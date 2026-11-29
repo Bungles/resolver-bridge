@@ -1,2 +1,6 @@
+# Made by the bridge on the PC; never in the repo, so updates leave them alone.
+hashes.json
+downloads.json
+state.json
 __pycache__/
 *.pyc
