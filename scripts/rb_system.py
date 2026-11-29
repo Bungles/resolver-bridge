@@ -16,6 +16,11 @@
 #   POST system/install {key}    one of the extensions below installed (git clone into extensions/)
 #
 #   POST system/extension {key: "bridge"}  this bridge updated the same way, from its own repo (a git copy only)
+#   POST system/enable {key, on}  one of the extensions below turned on / off in Forge (Forge's own list of turned-off
+#                                extensions, as its Extensions tab; after a restart) (1.5.7)
+#   POST system/uninstall {key | copy, permanent}  one of the extensions below, or another copy of this bridge found in
+#                                extensions (only those), moved to the Recycle Bin (permanent: deleted); after a restart.
+#                                Its settings in Forge's config stay (1.5.7)
 #
 # Installing and updating follow Forge's Settings > Resolver Bridge > "Allow Resolver to install and update" (on by
 # default; on a public link, --share / --ngrok, "Also on a public link" too, off by default): Forge refuses its own
@@ -105,6 +110,44 @@ def _disabled():
     return list(shared.opts.data.get("disabled_extensions", []) or [])
 
 
+def _set_disabled(names):
+    from modules import shared
+    shared.opts.data["disabled_extensions"] = list(names)
+    shared.opts.save(shared.config_filename)
+
+
+def _recycle_dir(p, permanent=False):
+    """A whole folder to the Recycle Bin (Send2Trash, then PowerShell on Windows), or deleted for good."""
+    if permanent:
+        import stat
+        def unlock(fn, path, _exc):  # git's object files are read-only on Windows
+            os.chmod(path, stat.S_IWRITE)
+            fn(path)
+        try:
+            shutil.rmtree(p, onerror=unlock)
+        except Exception as e:
+            raise BadRequest(f"Windows wouldn't delete it (is something in it open?): {e}")
+        return
+    try:
+        from send2trash import send2trash
+        send2trash(p)
+        if not os.path.exists(p):
+            return
+    except Exception as e:
+        print(f"{TAG} Send2Trash couldn't recycle {os.path.basename(p)}: {e}")
+    if os.name == "nt":
+        env = dict(os.environ, RB_RECYCLE=p)
+        cmd = ("Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory("
+               "$env:RB_RECYCLE, 'OnlyErrorDialogs', 'SendToRecycleBin')")
+        r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", cmd], env=env, capture_output=True,
+                           text=True, timeout=120, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if r.returncode == 0 and not os.path.exists(p):
+            return
+        raise BadRequest("Windows wouldn't put it in the Recycle Bin (is something in it open?): "
+                         + ((r.stderr or r.stdout or "").strip().splitlines() or [f"exit {r.returncode}"])[-1][:200])
+    raise BadRequest("Couldn't put it in the trash (send2trash isn't working).")
+
+
 def _get_json(url):
     import requests
     r = requests.get(url, timeout=20, headers={"Accept": "application/vnd.github+json", "User-Agent": "resolver-bridge"})
@@ -122,6 +165,7 @@ def _api_auth():
 
 FORGE_DIR, EXT_DIR, RESTARTABLE, RESTART, ALLOWED, DISABLED, GET_JSON, API_AUTH, PUBLIC = \
     _forge_dir, _ext_dir, _restartable, _restart, _allowed, _disabled, _get_json, _api_auth, _public
+SET_DISABLED, RECYCLE_DIR = _set_disabled, _recycle_dir
 GIT = os.environ.get("GIT", "git")
 
 # ---------------------------------------------------------------------------
@@ -170,6 +214,16 @@ def vkey(v):
 _lock = threading.Lock()
 _releases = {}  # owner/repo -> GitHub's releases (from the last check)
 _pending = []   # what was updated since Forge started (shown until a restart)
+_start = {}     # 1.5.7: the turned-off list as Forge started with it (what's loaded now)
+
+
+def _loaded_off():
+    if "off" not in _start:
+        try:
+            _start["off"] = set(DISABLED())
+        except Exception:
+            return set()
+    return _start["off"]
 _checked = {"at": 0}
 
 
@@ -283,7 +337,7 @@ def ext_status(key, name, url, use, check=False):
     if not f:
         return dict(out, installed=False)
     p = os.path.join(EXT_DIR(), f)
-    out.update({"installed": True, "folder": f, "enabled": f not in DISABLED()})
+    out.update({"installed": True, "folder": f, "enabled": f not in DISABLED(), "loaded": f not in _loaded_off()})
     if not os.path.isdir(os.path.join(p, ".git")):
         return dict(out, error="Not a git copy, so it can't be updated from here.")
     return _git_status(out, p, check)
@@ -463,6 +517,59 @@ def install_extension(key):
         return {"folder": folder}
 
 
+def _unnote(*whats):
+    for w in whats:
+        if w in _pending:
+            _pending.remove(w)
+
+
+def enable_extension(key, on):
+    """On / off in Forge's own list of turned-off extensions (by folder name, as its Extensions tab); takes effect after
+    a restart. Turning it back as it was cancels the restart line."""
+    _need_allowed()
+    k, name, url, use = _ext(key)
+    with _lock:
+        f = _installed(url)
+        if not f:
+            raise BadRequest(f"{name} isn't installed.")
+        _loaded_off()
+        off = [x for x in DISABLED() if x != f] + ([] if on else [f])
+        SET_DISABLED(off)
+        _unnote(f"{name} on", f"{name} off")
+        if (f in _loaded_off()) == bool(on):
+            _note(f"{name} {'on' if on else 'off'}")
+        print(f"{TAG} {name} turned {'on' if on else 'off'} (restart to use it)")
+        return {"enabled": bool(on)}
+
+
+def uninstall_extension(key=None, copy=None, permanent=False):
+    """One of the extensions Resolver uses, or another copy of this bridge (as named in the status), out of extensions:
+    to the Recycle Bin, or deleted for good. Never this bridge's own folder; nothing else."""
+    _need_allowed()
+    with _lock:
+        root = EXT_DIR()
+        if copy:
+            if copy not in bridge_status()["copies"]:
+                raise BadRequest(f"{copy} isn't another copy of Resolver Bridge.")
+            f, name = copy, copy
+        else:
+            k, name, url, use = _ext(key)
+            f = _installed(url)
+            if not f:
+                raise BadRequest(f"{name} isn't installed.")
+        p = os.path.join(root, f)
+        if os.path.dirname(os.path.realpath(p)) != os.path.realpath(root) or os.path.realpath(p) == os.path.realpath(BRIDGE_DIR()):
+            raise BadRequest("That folder can't be removed from here.")
+        _loaded_off()
+        RECYCLE_DIR(p, bool(permanent))
+        if f in DISABLED():  # a later install starts turned on
+            SET_DISABLED([x for x in DISABLED() if x != f])
+        _unnote(f"{name} on", f"{name} off")
+        _note(f"{name} removed")
+        print(f"{TAG} {name} {'deleted' if permanent else 'moved to the Recycle Bin'} (restart to finish)")
+        return {"removed": f, "permanent": bool(permanent)}
+
+
 def restart():
     if not RESTARTABLE():
         raise BadRequest("Forge wasn't started from webui.bat, so it can't restart itself. Restart it on the PC.")
@@ -539,6 +646,18 @@ def register(app):
         b = await body(request)
         return await run_in_threadpool(ok, lambda: install_extension(str(b.get("key") or "")))
 
+    @app.post(P + "/system/enable", dependencies=dep)
+    async def _enable(request: Request):
+        b = await body(request)
+        return await run_in_threadpool(ok, lambda: enable_extension(str(b.get("key") or ""), b.get("on") is True))
+
+    @app.post(P + "/system/uninstall", dependencies=dep)
+    async def _uninstall(request: Request):
+        b = await body(request)
+        return await run_in_threadpool(ok, lambda: uninstall_extension(str(b.get("key") or ""), str(b.get("copy") or ""),
+                                                                      b.get("permanent") is True))
+
+    _loaded_off()  # what Forge started with
     print(f"{TAG} system routes registered under {P}/")
 
 

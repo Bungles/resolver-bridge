@@ -72,9 +72,13 @@ pauses unfinished ones rather than losing them, and finished ones stay listed fo
   ignores (`webui-user.bat`, `config.json`, `styles.csv`, models, extensions, outputs, the venv) are never touched.
 - **Extensions**: only ADetailer-Neo, sd-forge-couple and Tag Autocomplete Neo, from their GitHub repos; updated as
   Forge's Extensions tab does (fetch, then reset to upstream), installed with `git clone`. Git must be on the PC.
+  They can also be turned on and off (Forge's own list of turned-off extensions, as its Extensions tab) and uninstalled
+  (the folder to the Recycle Bin, or deleted if Resolver's *Delete permanently* is on). Their settings in Forge's
+  `config.json` stay, for a later install.
 - **Resolver Bridge** itself: a git copy updates the same way, from this repo. Its own files beside the code
   (`hashes.json`, `downloads.json`, `state.json`) aren't in the repo, so updates keep them. Another copy in
-  `extensions` (an old `forge-neo-progress-bridge` folder) is named in Resolver, as both would load.
+  `extensions` (an old `forge-neo-progress-bridge` folder) is named in Resolver, as both would load, and can be removed
+  from there. Resolver never turns off or removes the bridge itself.
 - Versions are read from the PC each time, so updates made another way show too. Each takes effect after a restart.
 
 ## Hugging Face
