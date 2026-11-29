@@ -55,7 +55,7 @@ import traceback
 import uuid
 from urllib.parse import urlparse, urlencode, parse_qsl, urlunparse
 
-VERSION = "1.5.4"
+VERSION = "1.5.5"
 TAG = "[resolver-bridge]"
 KINDS = ("lora", "checkpoint", "adetailer", "embedding", "vae", "text_encoder", "controlnet", "upscaler")
 MODEL_EXT = {
@@ -258,11 +258,11 @@ def _hash_later(todo):
         _hash_thread.start()
 
 
-def _orphans(root, kind):
+def _orphans(root, kind, walk=None):
     """Info files with no model of their name beside them, by the checksum they hold (Civitai Browser Neo names its files
     after Civitai's file name, which isn't always the model's: adetailerNipples_v20Segm.json beside nipples_v2_yolov11s-seg.pt)."""
     found = {}
-    for d, dirs, files in os.walk(root):
+    for d, dirs, files in (walk if walk is not None else os.walk(root)):
         stems = {stem(n) for n in files if is_model(kind, n)}
         for n in files:
             if n.endswith(".json") and not n.endswith(".api_info.json") and n[:-5] not in stems:
@@ -279,9 +279,15 @@ def list_models(kind):
     if not os.path.isdir(root):
         return out
     cache = None
-    orphans = _orphans(root, kind)
+    # One walk of the folder (1.5.5: it was walked twice), and previews looked up in each folder's own file list rather
+    # than asked of the disk nine times a model.
+    walk = []
     for d, dirs, files in os.walk(root):
         dirs.sort()
+        walk.append((d, dirs, files))
+    orphans = _orphans(root, kind, walk)
+    for d, dirs, files in walk:
+        here = set(files)
         for n in sorted(files):
             if not is_model(kind, n):
                 continue
@@ -305,7 +311,7 @@ def list_models(kind):
                                          "activation text groups", "preferred weight", "modelTags", "hfRepo", "hfFile") if k in info}
             out.append({"path": rel_of(kind, full), "size": st.st_size, "mtime": int(st.st_mtime),
                         "sha256": sha.upper() if sha else None, "info": keep,
-                        "preview": any(os.path.isfile(os.path.join(d, stem(full) + s)) for s in PREVIEW_SUFFIXES)})
+                        "preview": any(stem(full) + s in here for s in PREVIEW_SUFFIXES)})
     _hash_later(todo)
     return out
 
@@ -684,15 +690,26 @@ def unlink(kind, path):
     return removed
 
 
+PREVIEW_MAX = 20 << 20  # a preview bigger than this (a long animation) isn't kept
+
+
 def _save_preview(url, d, s, label):
     try:
-        r = _requests().get(url, timeout=30, headers={"User-Agent": "Resolver-Bridge/" + VERSION})
+        r = _requests().get(url, timeout=30, headers={"User-Agent": "Resolver-Bridge/" + VERSION}, stream=True)
         ct = (r.headers.get("Content-Type") or "").lower()
         ext = ".jpeg" if "jpeg" in ct else ".webp" if "webp" in ct else ".gif" if "gif" in ct else ".png" if "png" in ct else None
-        if r.status_code == 200 and ext and r.content:
+        if r.status_code == 200 and ext:
+            data = b""
+            for chunk in r.iter_content(CHUNK):
+                data += chunk
+                if len(data) > PREVIEW_MAX:
+                    print(f"{TAG} preview not saved for {label}: over {PREVIEW_MAX >> 20} MB")
+                    return None
+            if not data:
+                return None
             name = s + ".preview" + ext
             with open(os.path.join(d, name), "wb") as f:
-                f.write(r.content)
+                f.write(data)
             return name
     except Exception:
         print(f"{TAG} preview not saved for {label}: {_say(Exception(traceback.format_exc().splitlines()[-1]))}")
@@ -774,14 +791,23 @@ def _restore():
         saved = json.load(open(DL_STATE, encoding="utf-8"))
     except Exception:
         return
+    n = 0
     with _jobs_lock:
         for d in saved if isinstance(saved, list) else []:
             if not isinstance(d, dict) or not d.get("id") or d["id"] in _jobs or not allowed_url(str(d.get("_url") or "")):
                 continue
             try:
-                inside(d.get("kind"), d.get("folder", ""), True)  # still inside a model folder
+                # still inside a model folder, the file too (a hand-edited or damaged downloads.json is skipped, never
+                # stops the bridge loading: 1.5.5)
+                folder = inside(d.get("kind"), d.get("folder", ""), True)
+                fin = os.path.realpath(str(d.get("_final") or ""))
+                if not d.get("_final") or os.path.dirname(fin) != folder:
+                    continue
+                if d.get("_zip_path") and os.path.dirname(os.path.realpath(str(d["_zip_path"]))) != folder:
+                    continue
             except Exception:
                 continue
+            n += 1
             j = dict(d, speed=None, _key="", _cancel=False)
             j.setdefault("finished", None)
             if d.get("state") in ("done", "failed", "cancelled"):
@@ -796,8 +822,8 @@ def _restore():
             j.pop("needkey", None)
             _jobs[j["id"]] = j
             _order.append(j["id"])
-    if saved:
-        print(f"{TAG} {len(saved)} download(s) from before the restart (unfinished ones paused)")
+    if n:
+        print(f"{TAG} {n} download(s) from before the restart (unfinished ones paused)")
 
 
 def resume(jid, key):
@@ -857,7 +883,7 @@ def queue_download(req, key):
             if j["state"] in ("queued", "running") and os.path.normcase(j["_final"]) == os.path.normcase(final):
                 raise BadRequest("already downloading")
         job = {"id": uuid.uuid4().hex[:12], "name": req.get("name") or filename, "kind": kind, "folder": folder,
-               "state": "queued", "bytes": 0, "total": int(req.get("size") or 0) or None, "speed": None, "error": None,
+               "state": "queued", "bytes": 0, "total": _int(req.get("size")) or None, "speed": None, "error": None,
                "path": rel_of(kind, final), "added": int(time.time()), "finished": None,
                "_url": url, "_key": key or "", "_final": final, "_sha": (req.get("sha256") or "").upper() or None,
                "_preview": prev, "_info": req.get("info") if isinstance(req.get("info"), dict) else None,
@@ -869,6 +895,13 @@ def queue_download(req, key):
     _start_worker()
     _queue_event.set()
     return _public(job)
+
+
+def _int(v):
+    try:
+        return max(0, int(v or 0))
+    except (TypeError, ValueError):
+        return 0
 
 
 def _start_worker():
@@ -958,6 +991,13 @@ def _download(job):
             job["total"] = (have + int(total)) if total and total.isdigit() else job["total"]
             job["bytes"] = have
         t0, b0 = time.time(), have
+        # The checksum worked out as it comes in (1.5.5): the whole file isn't read again afterwards (minutes for a
+        # big checkpoint). A resumed one reads what it already has first.
+        h = hashlib.sha256() if job["_sha"] else None
+        if h and have:
+            with open(part, "rb") as g:
+                for b in iter(lambda: g.read(CHUNK), b""):
+                    h.update(b)
         with open(part, "ab" if have else "wb") as f:
             for chunk in r.iter_content(CHUNK):
                 if job["_cancel"]:
@@ -965,6 +1005,8 @@ def _download(job):
                 if not chunk:
                     continue
                 f.write(chunk)
+                if h:
+                    h.update(chunk)
                 have += len(chunk)
                 now = time.time()
                 with _jobs_lock:
@@ -987,7 +1029,7 @@ def _download(job):
         except Exception:
             pass
     if job["_sha"]:
-        got = sha256_of(part)
+        got = h.hexdigest().upper()
         if got != job["_sha"]:
             os.remove(part)
             raise Exception(f"the file's checksum didn't match {src}'s (removed; try again)")
@@ -1319,6 +1361,17 @@ def register(app):
     from fastapi.security import HTTPBasic, HTTPBasicCredentials
 
     basic = HTTPBasic(auto_error=False)
+    from starlette.concurrency import run_in_threadpool
+
+    # 1.5.5: a route's work (git, deleting through PowerShell, unzipping, fetching a preview) runs off Forge's event loop,
+    # so it no longer holds up Forge's other requests (progress, the app's polls) while it runs; a body that isn't a JSON
+    # object reads as {} rather than failing.
+    async def body(request):
+        try:
+            b = await request.json()
+        except Exception:
+            return {}
+        return b if isinstance(b, dict) else {}
 
     def auth(credentials: HTTPBasicCredentials = Depends(basic)):
         spec = API_AUTH()
@@ -1377,10 +1430,9 @@ def register(app):
 
     @app.post(P + "/download", dependencies=dep)
     async def _download_route(request: Request):
-        body = await request.json()
-        b = body if isinstance(body, dict) else {}
+        b = await body(request)
         key = request.headers.get("X-HF-Token", "") if _is_hf(str(b.get("url") or "")) else request.headers.get("X-Civitai-Key", "")
-        return ok(lambda: queue_download(b, key))
+        return await run_in_threadpool(ok, lambda: queue_download(b, key))
 
     @app.get(P + "/downloads", dependencies=dep)
     def _downloads():
@@ -1392,8 +1444,8 @@ def register(app):
 
     @app.post(P + "/downloads/{jid}/password", dependencies=dep)
     async def _password(jid: str, request: Request):
-        b = await request.json()
-        return ok(lambda: unlock(jid, (b or {}).get("password")))
+        b = await body(request)
+        return await run_in_threadpool(ok, lambda: unlock(jid, b.get("password")))
 
     @app.post(P + "/downloads/{jid}/resume", dependencies=dep)
     def _resume(jid: str, request: Request):
@@ -1410,35 +1462,35 @@ def register(app):
 
     @app.post(P + "/move", dependencies=dep)
     async def _move(request: Request):
-        b = await request.json()
-        return ok(lambda: {"path": move(b.get("kind"), b.get("path"), b.get("folder", ""))})
+        b = await body(request)
+        return await run_in_threadpool(ok, lambda: {"path": move(b.get("kind"), b.get("path"), b.get("folder", ""))})
 
     @app.post(P + "/rename", dependencies=dep)
     async def _rename(request: Request):
-        b = await request.json()
-        return ok(lambda: {"path": rename(b.get("kind"), b.get("path"), b.get("name"))})
+        b = await body(request)
+        return await run_in_threadpool(ok, lambda: {"path": rename(b.get("kind"), b.get("path"), b.get("name"))})
 
     @app.post(P + "/refresh", dependencies=dep)
     async def _refresh(request: Request):
-        b = await request.json()
-        return ok(lambda: refresh((b or {}).get("kind")))
+        b = await body(request)
+        return await run_in_threadpool(ok, lambda: refresh(b.get("kind")))
 
     @app.post(P + "/describe", dependencies=dep)
     async def _describe(request: Request):
-        b = await request.json()
-        return ok(lambda: {"wrote": describe(b.get("kind"), b.get("path"), b.get("info"), b.get("api_info"), b.get("preview_url"))})
+        b = await body(request)
+        return await run_in_threadpool(ok, lambda: {"wrote": describe(b.get("kind"), b.get("path"), b.get("info"), b.get("api_info"), b.get("preview_url"))})
 
     @app.post(P + "/unlink", dependencies=dep)
     async def _unlink(request: Request):
-        b = await request.json()
-        return ok(lambda: {"removed": unlink(b.get("kind"), b.get("path"))})
+        b = await body(request)
+        return await run_in_threadpool(ok, lambda: {"removed": unlink(b.get("kind"), b.get("path"))})
 
     @app.post(P + "/delete", dependencies=dep)
     async def _delete(request: Request):
-        b = await request.json()
+        b = await body(request)
         perm = b.get("permanent") is True
         # "permanent" in the answer: an older bridge leaves it out, so the app knows it went to the bin
-        return ok(lambda: {"trashed": delete(b.get("kind"), b.get("path"), perm), "permanent": perm})
+        return await run_in_threadpool(ok, lambda: {"trashed": delete(b.get("kind"), b.get("path"), perm), "permanent": perm})
 
     print(f"{TAG} model routes registered under {P}/ (v{VERSION})")
 

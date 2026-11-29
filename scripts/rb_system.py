@@ -15,10 +15,12 @@
 #   POST system/extension {key}  one of the extensions below updated (as Forge's Extensions tab: fetch, reset to upstream)
 #   POST system/install {key}    one of the extensions below installed (git clone into extensions/)
 #
-# Installing and updating need Forge's Settings > Resolver Bridge > "Allow Resolver to install and update" (off until
-# turned on at the PC): Forge refuses its own extension installs when started with --listen, and this would otherwise
-# get round that. Only the extensions listed here and only Forge's own releases from its own GitHub repo are ever installed.
-# The bridge itself is updated by hand for now (it will update from its own GitHub repo once that's public).
+#   POST system/extension {key: "bridge"}  this bridge updated the same way, from its own repo (a git copy only)
+#
+# Installing and updating follow Forge's Settings > Resolver Bridge > "Allow Resolver to install and update" (on by
+# default; on a public link, --share / --ngrok, "Also on a public link" too, off by default): Forge refuses its own
+# extension installs when started with --listen, and this gets round that. Only the extensions listed here, this bridge,
+# and Forge's own releases from its own GitHub repo are ever installed or updated.
 
 import json
 import os
@@ -47,7 +49,6 @@ EXTS = (
 # The bridge itself (Ollie 2026-11-29): updated from GitHub like the extensions, when it's a git copy. The repo was
 # forge-neo-progress-bridge before; GitHub sends the old address on to the new one.
 BRIDGE = ("bridge", "Resolver Bridge", "https://github.com/Bungles/resolver-bridge", "Browser, restarts and updates")
-BRIDGE_OLD = "https://github.com/Bungles/forge-neo-progress-bridge"
 
 
 def _bridge_dir():
@@ -130,7 +131,11 @@ GIT = os.environ.get("GIT", "git")
 def git(cwd, *args, timeout=120):
     env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
     kw = {"creationflags": 0x08000000} if os.name == "nt" else {}  # no console window on Windows
-    r = subprocess.run([GIT, *args], cwd=cwd, capture_output=True, text=True, timeout=timeout, env=env, **kw)
+    try:
+        r = subprocess.run([GIT, *args], cwd=cwd, capture_output=True, text=True, timeout=timeout, env=env,
+                           encoding="utf-8", errors="replace", **kw)
+    except FileNotFoundError:
+        raise BadRequest("Git isn't installed on the PC (or isn't on its PATH), so nothing can be installed or updated.")
     if r.returncode:
         raise BadRequest((r.stderr or r.stdout or "git failed").strip().splitlines()[-1][:300])
     return r.stdout.strip()
@@ -269,6 +274,11 @@ def ext_status(key, name, url, use, check=False):
     out.update({"installed": True, "folder": f, "enabled": f not in DISABLED()})
     if not os.path.isdir(os.path.join(p, ".git")):
         return dict(out, error="Not a git copy, so it can't be updated from here.")
+    return _git_status(out, p, check)
+
+
+def _git_status(out, p, check):
+    """A git copy's new changes and newer releases (an extension or this bridge); check: GitHub asked first."""
     if check:
         try:
             git(p, "fetch", timeout=120)
@@ -285,6 +295,16 @@ def ext_status(key, name, url, use, check=False):
     rel = [r for r in _releases.get(out["repo"], []) if (r.get("published_at") or "") > (out["date"] or "")]
     out["releases"] = [_notes(r) for r in sorted(rel, key=lambda r: r.get("published_at") or "", reverse=True)]
     return out
+
+
+def _other_copy(q):
+    """Another copy of this bridge, or the old forge-neo-progress-bridge it replaces (both patch the same progress)."""
+    if os.path.isfile(os.path.join(q, "scripts", "rb_models.py")):
+        return True
+    try:
+        return "forge-neo-progress-bridge" in open(os.path.join(q, "scripts", "bridge.py"), encoding="utf-8", errors="replace").read()
+    except OSError:
+        return False
 
 
 def bridge_status(check=False):
@@ -296,32 +316,23 @@ def bridge_status(check=False):
     if os.path.isdir(root):
         for f in sorted(os.listdir(root)):
             q = os.path.join(root, f)
-            if os.path.realpath(q) != os.path.realpath(p) and os.path.isfile(os.path.join(q, "scripts", "rb_models.py")):
+            if os.path.isdir(q) and os.path.realpath(q) != os.path.realpath(p) and not f.endswith(".resolver-part") and _other_copy(q):
                 out["copies"].append(f)
     if not os.path.isdir(os.path.join(p, ".git")):
         return dict(out, error="Not a git copy, so it can't be updated from here.")
-    if check:
-        try:
-            git(p, "fetch", timeout=120)
-        except Exception as e:
-            out["error"] = f"Couldn't reach GitHub: {e}"
-        try:
-            _fetch_releases(out["repo"])
-        except Exception:
-            pass
-    out["date"] = _try(p, "log", "-1", "--format=%cI")
-    log = _try(p, "log", "HEAD..@{u}", "--format=%cI%x09%s", "-n", "40")
-    out["new"] = [dict(zip(("date", "msg"), l.split("\t", 1))) for l in log.splitlines() if "\t" in l]
-    out["count"] = int(_try(p, "rev-list", "--count", "HEAD..@{u}") or 0)
-    rel = [r for r in _releases.get(out["repo"], []) if (r.get("published_at") or "") > (out["date"] or "")]
-    out["releases"] = [_notes(r) for r in sorted(rel, key=lambda r: r.get("published_at") or "", reverse=True)]
-    return out
+    return _git_status(out, p, check)
 
 
 def _status(check):
-    return {"restartable": bool(RESTARTABLE()), "allowed": bool(ALLOWED()), "public": bool(PUBLIC()), "bridge": bridge_status(check),
-            "forge": forge_status(check), "extensions": [ext_status(*e, check=check) for e in EXTS],
-            "pending": list(_pending), "checked": _checked["at"]}
+    # Forge, the bridge and each extension at once (1.5.5): a check asks GitHub for each, which one after another took
+    # five fetches' time.
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=5) as ex:
+        b = ex.submit(bridge_status, check)
+        f = ex.submit(forge_status, check)
+        es = [ex.submit(ext_status, *e, check=check) for e in EXTS]
+        return {"restartable": bool(RESTARTABLE()), "allowed": bool(ALLOWED()), "public": bool(PUBLIC()), "bridge": b.result(),
+                "forge": f.result(), "extensions": [x.result() for x in es], "pending": list(_pending), "checked": _checked["at"]}
 
 
 def status(check=False):
@@ -452,6 +463,17 @@ def register(app):
     from fastapi.security import HTTPBasic, HTTPBasicCredentials
 
     basic = HTTPBasic(auto_error=False)
+    from starlette.concurrency import run_in_threadpool
+
+    # 1.5.5: a route's work (git, deleting through PowerShell, unzipping, fetching a preview) runs off Forge's event loop,
+    # so it no longer holds up Forge's other requests (progress, the app's polls) while it runs; a body that isn't a JSON
+    # object reads as {} rather than failing.
+    async def body(request):
+        try:
+            b = await request.json()
+        except Exception:
+            return {}
+        return b if isinstance(b, dict) else {}
 
     def auth(credentials: HTTPBasicCredentials = Depends(basic)):
         spec = API_AUTH()
@@ -486,18 +508,18 @@ def register(app):
 
     @app.post(P + "/system/forge", dependencies=dep)
     async def _forge(request: Request):
-        b = await request.json()
-        return ok(lambda: update_forge(str(b.get("tag") or ""), b.get("back") is True))
+        b = await body(request)
+        return await run_in_threadpool(ok, lambda: update_forge(str(b.get("tag") or ""), b.get("back") is True))
 
     @app.post(P + "/system/extension", dependencies=dep)
     async def _extension(request: Request):
-        b = await request.json()
-        return ok(lambda: update_extension(str(b.get("key") or "")))
+        b = await body(request)
+        return await run_in_threadpool(ok, lambda: update_extension(str(b.get("key") or "")))
 
     @app.post(P + "/system/install", dependencies=dep)
     async def _install(request: Request):
-        b = await request.json()
-        return ok(lambda: install_extension(str(b.get("key") or "")))
+        b = await body(request)
+        return await run_in_threadpool(ok, lambda: install_extension(str(b.get("key") or "")))
 
     print(f"{TAG} system routes registered under {P}/")
 
