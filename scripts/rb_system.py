@@ -1,0 +1,527 @@
+# resolver-bridge: Forge itself for Resolver (Config > System Settings: RESTART FORGE, FORGE & EXTENSIONS).
+#
+# Routes (JSON), under /resolver-bridge/, behind Forge's --api-auth when it is set:
+#   POST restart                 Forge stops and its webui.bat starts it again (only when started from webui.bat;
+#                                otherwise 400 and nothing happens). Answers first, restarts a second later.
+#   GET  system[?check=1]        what's on the PC: Forge Neo (release, branch, newer releases with their notes), this
+#                                bridge's version, the extensions Resolver uses (installed, turned off, new changes),
+#                                what was updated since Forge started (pending a restart). Read from the PC each time,
+#                                so updates made another way (the tray, Forge's own tab) show. check=1 also asks GitHub
+#                                (git fetch, GitHub's releases list) first.
+#   POST system/forge {tag}      Forge to that release (full releases on its own branch only); its own files become
+#                                the release's (hand edits to them replaced; files git ignores untouched)
+#   POST system/forge {tag, back: true}  back to the release it was on before its last update from here (kept in
+#                                state.json beside this folder; only while Forge is still on the release it went to)
+#   POST system/extension {key}  one of the extensions below updated (as Forge's Extensions tab: fetch, reset to upstream)
+#   POST system/install {key}    one of the extensions below installed (git clone into extensions/)
+#
+# Installing and updating need Forge's Settings > Resolver Bridge > "Allow Resolver to install and update" (off until
+# turned on at the PC): Forge refuses its own extension installs when started with --listen, and this would otherwise
+# get round that. Only the extensions listed here and only Forge's own releases from its own GitHub repo are ever installed.
+# The bridge itself is updated by hand for now (it will update from its own GitHub repo once that's public).
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import threading
+import time
+import traceback
+
+TAG = "[resolver-bridge]"
+HERE = os.path.dirname(os.path.abspath(__file__))
+STATE = os.path.join(os.path.dirname(HERE), "state.json")
+# On by default (Ollie 2026-11-29): a new key, as Forge's settings file can hold the old switch's saved "off". On a public
+# link (--share / --ngrok) a second switch is needed as well, off until turned on at the PC.
+OPT = "resolver_bridge_allow"
+OPT_PUBLIC = "resolver_bridge_allow_public"
+# The extensions Resolver uses: key, name, repo, what the app uses it for.
+EXTS = (
+    ("adetailer", "ADetailer-Neo", "https://github.com/Haoming02/ADetailer-Neo", "ADetailer passes"),
+    ("forgecouple", "sd-forge-couple", "https://github.com/Haoming02/sd-forge-couple", "Forge Couple"),
+    ("tagcomplete", "Tag Autocomplete Neo", "https://github.com/eduardoabreu81/sd-webui-tagcomplete-neo", "Tag autocomplete"),
+)
+
+
+# The bridge itself (Ollie 2026-11-29): updated from GitHub like the extensions, when it's a git copy. The repo was
+# forge-neo-progress-bridge before; GitHub sends the old address on to the new one.
+BRIDGE = ("bridge", "Resolver Bridge", "https://github.com/Bungles/resolver-bridge", "Browser, restarts and updates")
+BRIDGE_OLD = "https://github.com/Bungles/forge-neo-progress-bridge"
+
+
+def _bridge_dir():
+    return os.path.dirname(HERE)
+
+
+BRIDGE_DIR = _bridge_dir
+
+
+class BadRequest(Exception):
+    pass
+
+# ---------------------------------------------------------------------------
+# Forge (tests replace these)
+# ---------------------------------------------------------------------------
+
+def _forge_dir():
+    from modules.paths_internal import script_path
+    return script_path
+
+
+def _ext_dir():
+    from modules.paths_internal import extensions_dir
+    return extensions_dir
+
+
+def _restartable():
+    from modules import restart
+    return restart.is_restartable()
+
+
+def _restart():
+    from modules import restart
+    restart.restart_program()
+
+
+def _public():
+    try:
+        from modules import shared
+        return bool(getattr(shared.cmd_opts, "share", False) or getattr(shared.cmd_opts, "ngrok", None))
+    except Exception:
+        return False
+
+
+def _allowed():
+    from modules import shared
+    if not shared.opts.data.get(OPT, True):
+        return False
+    return not PUBLIC() or bool(shared.opts.data.get(OPT_PUBLIC, False))
+
+
+def _disabled():
+    from modules import shared
+    return list(shared.opts.data.get("disabled_extensions", []) or [])
+
+
+def _get_json(url):
+    import requests
+    r = requests.get(url, timeout=20, headers={"Accept": "application/vnd.github+json", "User-Agent": "resolver-bridge"})
+    r.raise_for_status()
+    return r.json()
+
+
+def _api_auth():
+    try:
+        from modules import shared
+        return shared.cmd_opts.api_auth or ""
+    except Exception:
+        return ""
+
+
+FORGE_DIR, EXT_DIR, RESTARTABLE, RESTART, ALLOWED, DISABLED, GET_JSON, API_AUTH, PUBLIC = \
+    _forge_dir, _ext_dir, _restartable, _restart, _allowed, _disabled, _get_json, _api_auth, _public
+GIT = os.environ.get("GIT", "git")
+
+# ---------------------------------------------------------------------------
+# git
+# ---------------------------------------------------------------------------
+
+def git(cwd, *args, timeout=120):
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+    kw = {"creationflags": 0x08000000} if os.name == "nt" else {}  # no console window on Windows
+    r = subprocess.run([GIT, *args], cwd=cwd, capture_output=True, text=True, timeout=timeout, env=env, **kw)
+    if r.returncode:
+        raise BadRequest((r.stderr or r.stdout or "git failed").strip().splitlines()[-1][:300])
+    return r.stdout.strip()
+
+
+def _try(cwd, *args):
+    try:
+        return git(cwd, *args)
+    except Exception:
+        return ""
+
+
+def _norm_url(u):
+    u = (u or "").strip().lower().rstrip("/")
+    return u[:-4] if u.endswith(".git") else u
+
+
+def _gh(url):
+    """owner/repo of a github.com URL, or None."""
+    m = re.match(r"^(?:https://|git@)github\.com[/:]([\w.-]+)/([\w.-]+?)(?:\.git)?/?$", (url or "").strip(), re.I)
+    return f"{m.group(1)}/{m.group(2)}" if m else None
+
+
+def vkey(v):
+    """A release name as numbers to compare (2.30.1 > 2.30 > 2.9)."""
+    return tuple(int(x) for x in re.findall(r"\d+", str(v or ""))) or (0,)
+
+# ---------------------------------------------------------------------------
+# What's on the PC
+# ---------------------------------------------------------------------------
+
+_lock = threading.Lock()
+_releases = {}  # owner/repo -> GitHub's releases (from the last check)
+_pending = []   # what was updated since Forge started (shown until a restart)
+_checked = {"at": 0}
+
+
+def bridge_version():
+    try:
+        src = open(os.path.join(BRIDGE_DIR(), "scripts", "rb_models.py"), encoding="utf-8").read()
+        return re.search(r'^VERSION = "([^"]+)"', src, re.M).group(1)
+    except Exception:
+        return "?"
+
+
+def _notes(rel):
+    return {"tag": rel.get("tag_name"), "date": rel.get("published_at") or "", "notes": (rel.get("body") or "").strip()}
+
+
+def _fetch_releases(repo):
+    try:
+        _releases[repo] = [r for r in GET_JSON(f"https://api.github.com/repos/{repo}/releases?per_page=40")
+                           if not r.get("draft") and not r.get("prerelease")]
+    except Exception as e:
+        print(f"{TAG} couldn't read {repo}'s releases: {e}")
+        raise
+
+
+def forge_status(check=False):
+    d = FORGE_DIR()
+    out = {"name": "Forge Neo"}
+    if not os.path.isdir(os.path.join(d, ".git")):
+        return dict(out, error="Not a git copy, so it can't be updated from here.")
+    branch = _try(d, "rev-parse", "--abbrev-ref", "HEAD")
+    if branch in ("", "HEAD"):  # on a release's commit itself (detached): the branch origin follows
+        branch = _try(d, "rev-parse", "--abbrev-ref", "origin/HEAD").split("/", 1)[-1] or "neo"
+    remote = _try(d, "config", "--get", "remote.origin.url")
+    repo = _gh(remote)
+    if check and repo:
+        try:
+            git(d, "fetch", "--tags", "origin", timeout=180)
+        except Exception as e:
+            out["error"] = f"Couldn't reach GitHub: {e}"
+        try:
+            _fetch_releases(repo)
+        except Exception as e:
+            out.setdefault("error", f"Couldn't read the releases: {e}")
+    tag = _try(d, "describe", "--tags", "--abbrev=0")
+    exact = _try(d, "describe", "--tags", "--exact-match")
+    dirty = [l for l in _try(d, "status", "--porcelain", "--untracked-files=no").splitlines() if l.strip()]
+    out.update({"version": tag or "?", "exact": bool(exact), "branch": branch, "repo": repo, "dirty": len(dirty),
+                "date": _try(d, "log", "-1", "--format=%cI")})
+    if not repo:
+        out.setdefault("error", "Not from GitHub, so updates can't be checked.")
+        return out
+    rel = [r for r in _releases.get(repo, []) if (r.get("target_commitish") or branch) == branch and vkey(r.get("tag_name")) > vkey(tag)]
+    rel.sort(key=lambda r: vkey(r.get("tag_name")), reverse=True)
+    out["newer"] = [_notes(r) for r in rel]
+    out["latest"] = rel[0]["tag_name"] if rel else (tag or None)
+    st = _state()
+    out["previous"] = st.get("forge_prev") if st.get("forge_to") and st.get("forge_to") == tag and out["exact"] else None
+    return out
+
+
+def _state():
+    try:
+        d = json.load(open(STATE, encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_state(d):
+    try:
+        if d:
+            with open(STATE + ".tmp", "w", encoding="utf-8") as f:
+                json.dump(d, f)
+            os.replace(STATE + ".tmp", STATE)
+        elif os.path.exists(STATE):
+            os.remove(STATE)
+    except Exception as e:
+        print(f"{TAG} couldn't save state.json: {e}")
+
+
+def _installed(url):
+    root = EXT_DIR()
+    if not os.path.isdir(root):
+        return None
+    want = _norm_url(url)
+    name = want.rsplit("/", 1)[-1]
+    for f in sorted(os.listdir(root)):
+        p = os.path.join(root, f)
+        if not os.path.isdir(p):
+            continue
+        if os.path.isdir(os.path.join(p, ".git")) and _norm_url(_try(p, "config", "--get", "remote.origin.url")) == want:
+            return f
+    return name if os.path.isdir(os.path.join(root, name)) else None
+
+
+def ext_status(key, name, url, use, check=False):
+    out = {"key": key, "name": name, "repo": _gh(url), "use": use}
+    f = _installed(url)
+    if not f:
+        return dict(out, installed=False)
+    p = os.path.join(EXT_DIR(), f)
+    out.update({"installed": True, "folder": f, "enabled": f not in DISABLED()})
+    if not os.path.isdir(os.path.join(p, ".git")):
+        return dict(out, error="Not a git copy, so it can't be updated from here.")
+    if check:
+        try:
+            git(p, "fetch", timeout=120)
+        except Exception as e:
+            out["error"] = f"Couldn't reach GitHub: {e}"
+        try:
+            _fetch_releases(out["repo"])
+        except Exception:
+            pass
+    out["date"] = _try(p, "log", "-1", "--format=%cI")
+    log = _try(p, "log", "HEAD..@{u}", "--format=%cI%x09%s", "-n", "40")
+    out["new"] = [dict(zip(("date", "msg"), l.split("\t", 1))) for l in log.splitlines() if "\t" in l]
+    out["count"] = int(_try(p, "rev-list", "--count", "HEAD..@{u}") or 0)
+    rel = [r for r in _releases.get(out["repo"], []) if (r.get("published_at") or "") > (out["date"] or "")]
+    out["releases"] = [_notes(r) for r in sorted(rel, key=lambda r: r.get("published_at") or "", reverse=True)]
+    return out
+
+
+def bridge_status(check=False):
+    """Like an extension's, for the bridge's own folder; plus any other copy of it in extensions (two copies load twice)."""
+    p = BRIDGE_DIR()
+    out = {"key": "bridge", "name": BRIDGE[1], "repo": _gh(BRIDGE[2]), "use": BRIDGE[3], "installed": True,
+           "version": bridge_version(), "folder": os.path.basename(p), "copies": []}
+    root = EXT_DIR()
+    if os.path.isdir(root):
+        for f in sorted(os.listdir(root)):
+            q = os.path.join(root, f)
+            if os.path.realpath(q) != os.path.realpath(p) and os.path.isfile(os.path.join(q, "scripts", "rb_models.py")):
+                out["copies"].append(f)
+    if not os.path.isdir(os.path.join(p, ".git")):
+        return dict(out, error="Not a git copy, so it can't be updated from here.")
+    if check:
+        try:
+            git(p, "fetch", timeout=120)
+        except Exception as e:
+            out["error"] = f"Couldn't reach GitHub: {e}"
+        try:
+            _fetch_releases(out["repo"])
+        except Exception:
+            pass
+    out["date"] = _try(p, "log", "-1", "--format=%cI")
+    log = _try(p, "log", "HEAD..@{u}", "--format=%cI%x09%s", "-n", "40")
+    out["new"] = [dict(zip(("date", "msg"), l.split("\t", 1))) for l in log.splitlines() if "\t" in l]
+    out["count"] = int(_try(p, "rev-list", "--count", "HEAD..@{u}") or 0)
+    rel = [r for r in _releases.get(out["repo"], []) if (r.get("published_at") or "") > (out["date"] or "")]
+    out["releases"] = [_notes(r) for r in sorted(rel, key=lambda r: r.get("published_at") or "", reverse=True)]
+    return out
+
+
+def _status(check):
+    return {"restartable": bool(RESTARTABLE()), "allowed": bool(ALLOWED()), "public": bool(PUBLIC()), "bridge": bridge_status(check),
+            "forge": forge_status(check), "extensions": [ext_status(*e, check=check) for e in EXTS],
+            "pending": list(_pending), "checked": _checked["at"]}
+
+
+def status(check=False):
+    """Reading what's on the PC needs no lock (so the app's quick looks aren't held up by a check or an update); asking
+    GitHub (git fetch) waits for any update running, and updates wait for it."""
+    if not check:
+        return _status(False)
+    with _lock:
+        _checked["at"] = time.time()
+        return _status(True)
+
+# ---------------------------------------------------------------------------
+# Updates
+# ---------------------------------------------------------------------------
+
+def _need_allowed():
+    if not ALLOWED():
+        if PUBLIC():
+            raise BadRequest("Forge is on a public link (--share / --ngrok), so installing and updating are off. Turn on "
+                             "\"Also on a public link\" in Forge's Settings > Resolver Bridge to allow them.")
+        raise BadRequest("Turn on \"Allow Resolver to install and update\" in Forge's Settings > Resolver Bridge first.")
+
+
+def _note(what):
+    if what not in _pending:
+        _pending.append(what)
+
+
+def update_forge(tag, back=False):
+    _need_allowed()
+    with _lock:
+        d = FORGE_DIR()
+        st = forge_status()
+        if back:
+            if not tag or st.get("previous") != tag:
+                raise BadRequest("Forge Neo can only go back to the release it was on before its last update from here.")
+        elif not any(n["tag"] == tag for n in st.get("newer", [])):
+            raise BadRequest(f"{tag} isn't a newer Forge Neo release.")
+        was = st.get("version") if st.get("version") not in (None, "?") else None  # its release (or the one it's based on)
+        git(d, "fetch", "origin", f"refs/tags/{tag}:refs/tags/{tag}", timeout=180)
+        # Forge's own files become the release's, as Forge's Extensions tab updates an extension: changes made to them
+        # by hand are replaced. Files git ignores (webui-user.bat, config.json, styles.csv, models, extensions,
+        # outputs, venv) are never touched. The branch moves to the release.
+        git(d, "reset", "--hard", tag, timeout=180)
+        # The release it was on, so it can go back (once); going back forgets it.
+        _save_state({} if back else ({"forge_prev": was, "forge_to": tag} if was else {}))
+        _note(f"Forge Neo {tag}")
+        print(f"{TAG} Forge Neo updated to {tag} (restart to use it)")
+        return {"version": tag}
+
+
+def _ext(key):
+    for e in EXTS:
+        if e[0] == key:
+            return e
+    raise BadRequest(f"unknown extension: {key}")
+
+
+def update_bridge():
+    """fetch + reset to its branch on GitHub, as the extensions; its own files (hashes, downloads, state) aren't in the
+    repo, so they stay. The new code runs after a restart."""
+    _need_allowed()
+    with _lock:
+        p = BRIDGE_DIR()
+        if not os.path.isdir(os.path.join(p, ".git")):
+            raise BadRequest("Resolver Bridge isn't a git copy, so it can't be updated from here. Install it with git clone (see its README).")
+        git(p, "fetch", timeout=120)
+        git(p, "reset", "--hard", "@{u}")
+        _note(BRIDGE[1])
+        print(f"{TAG} Resolver Bridge updated (restart to use it)")
+        return {"date": _try(p, "log", "-1", "--format=%cI")}
+
+
+def update_extension(key):
+    if key == "bridge":
+        return update_bridge()
+    _need_allowed()
+    k, name, url, use = _ext(key)
+    with _lock:
+        f = _installed(url)
+        if not f:
+            raise BadRequest(f"{name} isn't installed.")
+        p = os.path.join(EXT_DIR(), f)
+        git(p, "fetch", timeout=120)
+        git(p, "reset", "--hard", "@{u}")  # as Forge's own Extensions tab updates
+        _note(name)
+        print(f"{TAG} {name} updated (restart to use it)")
+        return {"date": _try(p, "log", "-1", "--format=%cI")}
+
+
+def install_extension(key):
+    _need_allowed()
+    k, name, url, use = _ext(key)
+    with _lock:
+        if _installed(url):
+            raise BadRequest(f"{name} is already installed.")
+        root = EXT_DIR()
+        folder = url.rstrip("/").rsplit("/", 1)[-1]
+        dest, tmp = os.path.join(root, folder), os.path.join(root, folder + ".resolver-part")
+        if os.path.exists(dest):
+            raise BadRequest(f"There's already a folder called {folder} in extensions.")
+        shutil.rmtree(tmp, ignore_errors=True)
+        try:
+            git(root, "clone", url, tmp, timeout=600)
+            os.replace(tmp, dest)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        _note(name)
+        print(f"{TAG} {name} installed (restart to use it)")
+        return {"folder": folder}
+
+
+def restart():
+    if not RESTARTABLE():
+        raise BadRequest("Forge wasn't started from webui.bat, so it can't restart itself. Restart it on the PC.")
+    print(f"{TAG} restarting Forge for Resolver")
+    threading.Timer(1.0, RESTART).start()
+    return {"restarting": True}
+
+# ---------------------------------------------------------------------------
+# Routes and the Settings switch
+# ---------------------------------------------------------------------------
+
+def register(app):
+    from secrets import compare_digest
+    from fastapi import Depends, HTTPException, Request
+    from fastapi.responses import JSONResponse
+    from fastapi.security import HTTPBasic, HTTPBasicCredentials
+
+    basic = HTTPBasic(auto_error=False)
+
+    def auth(credentials: HTTPBasicCredentials = Depends(basic)):
+        spec = API_AUTH()
+        if not spec:
+            return True
+        users = dict(a.split(":", 1) for a in spec.split(",") if ":" in a)
+        if credentials and credentials.username in users and compare_digest(credentials.password, users[credentials.username]):
+            return True
+        raise HTTPException(status_code=401, detail="Incorrect username or password", headers={"WWW-Authenticate": "Basic"})
+
+    def ok(fn):
+        try:
+            return fn()
+        except BadRequest as e:
+            return JSONResponse({"error": str(e)}, status_code=400)
+        except subprocess.TimeoutExpired:
+            return JSONResponse({"error": "git took too long (is GitHub reachable?)"}, status_code=500)
+        except Exception as e:
+            print(f"{TAG} error:\n{traceback.format_exc()}")
+            return JSONResponse({"error": str(e) or e.__class__.__name__}, status_code=500)
+
+    P = "/resolver-bridge"
+    dep = [Depends(auth)]
+
+    @app.post(P + "/restart", dependencies=dep)
+    def _restart_route():
+        return ok(restart)
+
+    @app.get(P + "/system", dependencies=dep)
+    def _system(check: int = 0):
+        return ok(lambda: status(bool(check)))
+
+    @app.post(P + "/system/forge", dependencies=dep)
+    async def _forge(request: Request):
+        b = await request.json()
+        return ok(lambda: update_forge(str(b.get("tag") or ""), b.get("back") is True))
+
+    @app.post(P + "/system/extension", dependencies=dep)
+    async def _extension(request: Request):
+        b = await request.json()
+        return ok(lambda: update_extension(str(b.get("key") or "")))
+
+    @app.post(P + "/system/install", dependencies=dep)
+    async def _install(request: Request):
+        b = await request.json()
+        return ok(lambda: install_extension(str(b.get("key") or "")))
+
+    print(f"{TAG} system routes registered under {P}/")
+
+
+def _on_app_started(_demo, app):
+    try:
+        register(app)
+    except Exception:
+        print(f"{TAG} couldn't register the system routes:\n{traceback.format_exc()}")
+
+
+def _on_ui_settings():
+    from modules import shared
+    shared.opts.add_option(OPT, shared.OptionInfo(
+        True, "Allow Resolver to install and update Forge Neo and the extensions Resolver uses",
+        section=("resolver_bridge", "Resolver Bridge")))
+    shared.opts.add_option(OPT_PUBLIC, shared.OptionInfo(
+        False, "Also on a public link (Forge started with --share or --ngrok)",
+        section=("resolver_bridge", "Resolver Bridge")))
+
+
+try:
+    from modules import script_callbacks
+    script_callbacks.on_app_started(_on_app_started)
+    script_callbacks.on_ui_settings(_on_ui_settings)
+except Exception:
+    pass
