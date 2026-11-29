@@ -1,21 +1,33 @@
-# forge-neo-progress-bridge
+# resolver-bridge
 
-A [Forge Neo](https://github.com/Haoming02/sd-webui-forge-classic) extension that exposes live ADetailer detection counts and tiled-upscaler progress over HTTP, so a client app can show real progress instead of a generic "still working" indicator. Neither signal is in Forge Neo's API today — both are patched in place from internal values and served as JSON on a new route, with no separate process or console-log scraping involved.
+A [Forge Neo](https://github.com/Haoming02/sd-webui-forge-classic) extension that gives the [Resolver](https://github.com/Bungles) Android app what Forge's own API doesn't have. It replaces forge-neo-progress-bridge.
+
+- **Live progress:** ADetailer detection counts and tiled-upscaler progress, at the same address as before.
+- **Model management:** downloads from Civitai and Hugging Face with progress, pause and resume. Moves, renames and deletes LoRAs, checkpoints, ADetailer models, embeddings, VAEs, text encoders, ControlNet models and upscalers, with their info and previews. Forge's model lists refresh after each change.
+- **Forge itself:** restarts Forge, and installs and updates Forge Neo, the extensions Resolver uses and this bridge, from their GitHub releases.
 
 ## Install
 
+Remove `forge-neo-progress-bridge` from `extensions` if you have it, then:
+
 ```
 cd <your Forge Neo install>/extensions
-git clone https://github.com/<your-username>/forge-neo-progress-bridge.git
+git clone https://github.com/Bungles/resolver-bridge
 ```
 
-Restart Forge Neo. No configuration needed — if ADetailer-Neo isn't installed, `adetailer` just always reports `active: false`.
+Restart Forge Neo. Installed with git, Resolver can keep the bridge up to date for you.
 
 ## Requirements
 
 - [Forge Neo](https://github.com/Haoming02/sd-webui-forge-classic) (the `neo` branch of sd-webui-forge-classic)
-- [ADetailer-Neo](https://github.com/Haoming02/ADetailer-Neo), for the `adetailer` signal — `upscale` works without it
+- Git on the PC, for installs and updates
+- [ADetailer-Neo](https://github.com/Haoming02/ADetailer-Neo), only for ADetailer progress
 
-## How it works
+## Safety
 
-ADetailer's detection functions and a few of its Script hooks are monkey-patched in place to capture counts, unit index, and batch index, and to reset stale state between images and jobs. `tqdm.tqdm` itself is patched and filtered to bars whose description contains "Composite" to track tile progress, covering both CPU/GPU Composite paths regardless of which Forge code calls into them. Every patch is independent and retried on every poll until it attaches, so a startup-ordering hiccup self-heals without a restart.
+- It only touches Forge's model folders.
+- It only downloads from Civitai and Hugging Face.
+- It only installs or updates Forge Neo, ADetailer-Neo, sd-forge-couple, Tag Autocomplete Neo and itself, from their own repos.
+- Deleted models go to the Recycle Bin.
+- If Forge runs with `--api-auth`, the bridge uses the same login.
+- Installing and updating can be turned off in Forge's Settings > Resolver Bridge. They're off on a public link (`--share` or `--ngrok`) unless you turn them on there.
