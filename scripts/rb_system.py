@@ -181,6 +181,18 @@ def bridge_version():
         return "?"
 
 
+def _when(t):
+    """An ISO time as a moment, so git's local times (2026-11-29T20:21:00+09:00) and GitHub's UTC ones
+    (2026-11-29T12:10:00Z) compare (1.5.6: compared as text, a release made within 9 hours of the last commit in Japan
+    was taken as older and its notes left out). Unreadable: the start of time."""
+    from datetime import datetime, timezone
+    try:
+        d = datetime.fromisoformat((t or "").strip().replace("Z", "+00:00"))
+        return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return datetime.min.replace(tzinfo=timezone.utc)
+
+
 def _notes(rel):
     return {"tag": rel.get("tag_name"), "date": rel.get("published_at") or "", "notes": (rel.get("body") or "").strip()}
 
@@ -292,8 +304,8 @@ def _git_status(out, p, check):
     log = _try(p, "log", "HEAD..@{u}", "--format=%cI%x09%s", "-n", "40")
     out["new"] = [dict(zip(("date", "msg"), l.split("\t", 1))) for l in log.splitlines() if "\t" in l]
     out["count"] = int(_try(p, "rev-list", "--count", "HEAD..@{u}") or 0)
-    rel = [r for r in _releases.get(out["repo"], []) if (r.get("published_at") or "") > (out["date"] or "")]
-    out["releases"] = [_notes(r) for r in sorted(rel, key=lambda r: r.get("published_at") or "", reverse=True)]
+    rel = [r for r in _releases.get(out["repo"], []) if _when(r.get("published_at")) > _when(out["date"])]
+    out["releases"] = [_notes(r) for r in sorted(rel, key=lambda r: _when(r.get("published_at")), reverse=True)]
     return out
 
 
@@ -320,7 +332,13 @@ def bridge_status(check=False):
                 out["copies"].append(f)
     if not os.path.isdir(os.path.join(p, ".git")):
         return dict(out, error="Not a git copy, so it can't be updated from here.")
-    return _git_status(out, p, check)
+    out = _git_status(out, p, check)
+    # 1.5.6: the version an update brings, read from GitHub's copy of rb_models.py (the app can show 1.5.4 -> 1.5.5)
+    if out.get("count"):
+        m = re.search(r'^VERSION = "([^"]+)"', _try(p, "show", "@{u}:scripts/rb_models.py"), re.M)
+        if m and m.group(1) != out["version"]:
+            out["latest"] = m.group(1)
+    return out
 
 
 def _status(check):

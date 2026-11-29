@@ -1,11 +1,10 @@
-# forge-neo-progress-bridge
+# Resolver Bridge: progress (this file; it began as forge-neo-progress-bridge)
 #
-# Forge Neo extension exposing ADetailer face/hand detection counts and
-# tiled-upscaler tile progress via GET /forge-neo-progress-bridge/status,
-# so Resolver can show real progress instead of generic indicators.
-#
-# Install: drop this file at
-#   extensions/forge-neo-progress-bridge/scripts/bridge.py
+# Exposes ADetailer face/hand detection counts and tiled-upscaler tile
+# progress via GET /forge-neo-progress-bridge/status (the old address, kept
+# so every Resolver version finds it), so Resolver can show real progress
+# instead of generic indicators. The rest of the bridge is rb_models.py and
+# rb_system.py beside it. Console lines start [resolver-bridge] (1.5.6).
 #
 # All logging here goes through plain print(), not the `logging` module -
 # Forge Neo's logging setup was found to silently swallow this extension's
@@ -30,7 +29,7 @@ import traceback
 try:
     from modules import script_callbacks
 except Exception:
-    print("[forge-neo-progress-bridge] FAILED to import modules.script_callbacks:")
+    print("[resolver-bridge] FAILED to import modules.script_callbacks:")
     print(traceback.format_exc())
     raise
 
@@ -124,7 +123,7 @@ def _set_issue(key, msg):
         was_set = _issues.get(key) is not None
         _issues[key] = msg
     if not was_set:
-        print(f"[forge-neo-progress-bridge] WARNING: {msg}")
+        print(f"[resolver-bridge] WARNING: {msg}")
 
 
 def _clear_issue(key, ok_msg=None):
@@ -132,7 +131,7 @@ def _clear_issue(key, ok_msg=None):
         was_set = _issues.get(key) is not None
         _issues[key] = None
     if was_set and ok_msg:
-        print(f"[forge-neo-progress-bridge] {ok_msg}")
+        print(f"[resolver-bridge] {ok_msg}")
 
 
 def _set_adetailer(count, detector, unit_index, batch_index):
@@ -257,7 +256,7 @@ def _wrap_predict(orig_fn, detector_label):
             )
         except Exception:
             print(
-                f"[forge-neo-progress-bridge] WARNING: couldn't read .bboxes off "
+                f"[resolver-bridge] WARNING: couldn't read .bboxes off "
                 f"{detector_label}'s return value:"
             )
             print(traceback.format_exc())
@@ -627,9 +626,9 @@ def bridge_api(_demo, app):
         async def _status():
             return _status_payload()
 
-        print("[forge-neo-progress-bridge] route registered: /forge-neo-progress-bridge/status")
+        print("[resolver-bridge] route registered: /forge-neo-progress-bridge/status")
     except Exception:
-        print("[forge-neo-progress-bridge] bridge_api() raised an exception:")
+        print("[resolver-bridge] bridge_api() raised an exception:")
         print(traceback.format_exc())
         raise
 
@@ -637,6 +636,6 @@ def bridge_api(_demo, app):
 try:
     script_callbacks.on_app_started(bridge_api)
 except Exception:
-    print("[forge-neo-progress-bridge] FAILED to register on_app_started callback:")
+    print("[resolver-bridge] FAILED to register on_app_started callback:")
     print(traceback.format_exc())
     raise

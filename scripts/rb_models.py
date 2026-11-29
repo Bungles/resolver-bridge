@@ -55,7 +55,7 @@ import traceback
 import uuid
 from urllib.parse import urlparse, urlencode, parse_qsl, urlunparse
 
-VERSION = "1.5.5"
+VERSION = "1.5.6"
 TAG = "[resolver-bridge]"
 KINDS = ("lora", "checkpoint", "adetailer", "embedding", "vae", "text_encoder", "controlnet", "upscaler")
 MODEL_EXT = {
