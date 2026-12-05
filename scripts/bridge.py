@@ -1,29 +1,12 @@
-# Resolver Bridge: progress (this file; it began as forge-neo-progress-bridge)
+# Resolver Bridge: progress for Resolver (it began as forge-neo-progress-bridge). ADetailer detection counts and
+# tiled-upscaler progress at GET /forge-neo-progress-bridge/status (the old address, so every Resolver version finds
+# it). The rest of the bridge is rb_models.py, rb_system.py and rb_files.py beside it.
 #
-# Exposes ADetailer face/hand detection counts and tiled-upscaler tile
-# progress via GET /forge-neo-progress-bridge/status (the old address, kept
-# so every Resolver version finds it), so Resolver can show real progress
-# instead of generic indicators. The rest of the bridge is rb_models.py and
-# rb_system.py beside it. Console lines start [resolver-bridge] (1.5.6).
-#
-# All logging here goes through plain print(), not the `logging` module -
-# Forge Neo's logging setup was found to silently swallow this extension's
-# logger.info()/logger.warning() calls during early testing (root cause
-# never pinned down), which briefly looked like the patches themselves were
-# failing. print() reliably reaches Forge's console, so it's used
-# throughout, including for real (non-diagnostic) status messages. Don't
-# "clean this up" back to logging without re-confirming that's fixed.
-#
-# Full design history, done-test evidence, and the rationale behind each
-# patch (unit_index, batch_index, the postprocess_image reset, why
-# `errors` isn't a louder failure mode, etc.) lives in workflow.md in this
-# project - that's the authoritative changelog. Keep it in sync rather than
-# re-narrating history here: duplicated rationale in this header previously
-# drifted out of date (claimed unit_index/batch_index were unverified after
-# both had already been live-verified in workflow.md).
+# print(), not logging: Forge Neo's logging setup swallowed this extension's logger output.
 
 import sys
 import threading
+import time
 import traceback
 
 try:
@@ -45,9 +28,7 @@ _state = {
     "upscale": {"active": False, "current": None, "total": None, "desc": None},
 }
 
-# Keyed issues rather than an append-only log, so a problem that gets fixed
-# (e.g. ADetailer patch succeeds on a later retry) disappears from "errors"
-# instead of leaving a stale message behind forever.
+# Problems by name, so one that's fixed later (a patch attaching on a retry) leaves "errors".
 _issues_lock = threading.Lock()
 _issues = {
     "adetailer": None,
@@ -58,12 +39,7 @@ _issues = {
     "tqdm": None,
 }
 
-# Set by the _postprocess_image_inner patch just before it calls into the
-# (separately patched) predict functions, and read by them at the moment
-# they fire - passes `n` (which unit, in order) across a call boundary the
-# predict functions don't otherwise have access to. Guarded by _state_lock
-# since it's read/written from the same generation-thread context as
-# _state itself, not because it's expected to be contended.
+# Which ADetailer unit is running (set by the _postprocess_image_inner patch, read by the predict wrappers).
 _current_unit_index = None
 
 
@@ -78,18 +54,8 @@ def _get_current_unit_index():
         return _current_unit_index
 
 
-# batch_index tracking. _batch_index_counter is the free-running "next value
-# to hand out" counter, advanced once per image (from the existing
-# postprocess_image reset hook - see _ensure_adetailer_reset_patched).
-# _current_batch_index is the value captured for whichever image is
-# currently being processed, read by _wrap_predict the same way
-# _current_unit_index is. The counter itself is only ever reset to 0 by the
-# separate process_batch patch (_ensure_adetailer_batch_index_patched), which
-# sets _batch_index_patch_ok on success - if that patch never attaches, the
-# counter still ticks upward on every image but _get_current_batch_index()
-# reports null instead of the (meaningless, never-reset) number, since a
-# wrong batch_index would actively mislead Resolver rather than just being
-# absent.
+# The image's place in its batch: counted up per image (postprocess_image), back to 0 per batch (process_batch).
+# Without the process_batch patch it's never reset, so it's reported as null rather than a wrong number.
 _batch_index_counter = 0
 _current_batch_index = None
 _batch_index_patch_ok = False
@@ -102,9 +68,6 @@ def _reset_batch_index_counter():
 
 
 def _consume_batch_index():
-    """Called once per image, from the postprocess_image reset hook -
-    captures this image's batch_index and advances the counter for the next
-    image in the same batch."""
     global _batch_index_counter, _current_batch_index
     with _state_lock:
         _current_batch_index = _batch_index_counter
@@ -167,31 +130,11 @@ def _clear_upscale():
 
 
 # --------------------------------------------------------------------------
-# Stage 1 — ADetailer face/hand counts
+# ADetailer detection counts
 #
-# adetailer.py does `from lib_adetailer import ultralytics_predict,
-# mediapipe_predict` at import time, so patching the originals in
-# lib_adetailer would NOT affect adetailer.py's already-bound copies of
-# those names. We have to patch the names inside adetailer.py's own module
-# object.
-#
-# Finding that module object is the real gotcha. Forge/A1111-family
-# extension loading (modules/scripts.py -> modules/script_loading.py) loads
-# each extension script with importlib.util.spec_from_file_location() +
-# module_from_spec() + exec_module() called directly - and that path does
-# NOT insert the module into sys.modules (that only happens via the normal
-# import machinery / importlib.import_module()). Confirmed against a real
-# Forge Neo run: a sys.modules scan reliably came back empty even with
-# ADetailer-Neo installed and enabled.
-#
-# The module object is still reachable, though: Forge records it on
-# modules.scripts.scripts_data when it registers the Script subclasses each
-# extension file defines. We walk that registry and, for each entry, look at
-# whatever module object it's carrying - matching by the module's __file__
-# rather than by any specific attribute name on the registry entry, since
-# that shape isn't guaranteed to be identical across Forge/A1111 forks.
-# sys.modules is still checked too, cheaply, as a harmless first pass in
-# case a given fork's loader does register it there.
+# adetailer.py binds ultralytics_predict / mediapipe_predict at import, so they're patched in its own module. Forge
+# loads extension scripts without putting them in sys.modules, so the module is found through
+# modules.scripts.scripts_data (by its __file__), with sys.modules as a first look.
 # --------------------------------------------------------------------------
 
 def _is_adetailer_module(mod):
@@ -225,10 +168,7 @@ def _find_adetailer_module():
 
 
 def _find_adetailer_script_class(mod):
-    """The Script subclass ADetailer-Neo registers, found by looking inside
-    the already-located adetailer.py module rather than by name - avoids
-    depending on what ADetailer-Neo happens to call the class, same spirit
-    as matching the module by __file__ instead of by sys.modules name."""
+    """The Script subclass in adetailer.py (whatever it's called)."""
     try:
         from modules import scripts as forge_scripts
     except Exception:
@@ -266,21 +206,19 @@ def _wrap_predict(orig_fn, detector_label):
 
 
 _adetailer_fully_patched = False
+_adetailer_looked = 0.0
+LOOK_EVERY = 30  # seconds between looks for ADetailer while it isn't found (it's polled during every generation)
 
 
 def _ensure_adetailer_patched():
-    """Idempotent. Once all four sub-patches (predict-hooking,
-    state-resetting, unit_index, batch_index) have succeeded, short-circuits
-    on _adetailer_fully_patched instead of re-scanning sys.modules /
-    scripts_data and re-walking the Script class's attributes on every
-    single /status poll - that full discovery only runs while something is
-    still unpatched, so a startup-ordering hiccup keeps self-healing without
-    a Forge restart, but the steady state (the vast majority of polls) is a
-    single boolean check. count/active are the only two guaranteed to work
-    if everything past predict-hooking fails to attach."""
-    global _adetailer_fully_patched
+    """Tried on every /status poll until all four patches are on; then a single check."""
+    global _adetailer_fully_patched, _adetailer_looked
     if _adetailer_fully_patched:
         return True
+    now = time.monotonic()
+    if _adetailer_looked and now - _adetailer_looked < LOOK_EVERY:
+        return False
+    _adetailer_looked = now
 
     mod = _find_adetailer_module()
     if mod is None:
@@ -313,8 +251,6 @@ def _ensure_adetailer_patched():
             _clear_issue("adetailer", f"ADetailer hook installed on {mod.__file__}")
             predict_ok = True
 
-    # Found once here and passed down, rather than each sub-patch below
-    # re-running its own _find_adetailer_script_class() scan.
     script_class = _find_adetailer_script_class(mod)
 
     reset_ok = _ensure_adetailer_reset_patched(script_class)
@@ -322,17 +258,13 @@ def _ensure_adetailer_patched():
     batch_index_ok = _ensure_adetailer_batch_index_patched(script_class)
 
     _adetailer_fully_patched = predict_ok and reset_ok and unit_index_ok and batch_index_ok
+    if _adetailer_fully_patched:
+        _adetailer_looked = 0.0
     return _adetailer_fully_patched
 
 
 def _ensure_adetailer_reset_patched(script_class):
-    """Clears adetailer state at the start of every image's
-    postprocess_image() call (fires once per image regardless of unit
-    count) so a stale value from a previous image/run doesn't linger, and
-    advances the batch_index counter at the same boundary - no separate
-    per-image hook needed for that the way unit_index needed
-    _postprocess_image_inner. See workflow.md for full rationale and
-    done-test evidence."""
+    """postprocess_image (once per image): the last image's count cleared, the batch place counted on."""
     if script_class is None:
         _set_issue(
             "adetailer_reset",
@@ -370,11 +302,7 @@ def _ensure_adetailer_reset_patched(script_class):
 
 
 def _ensure_adetailer_unit_index_patched(script_class):
-    """Captures `n` (which configured ADetailer unit) from
-    _postprocess_image_inner so unit_index can be reported. Independent of
-    the other sub-patches - if this fails, count/active still work and
-    unit_index just stays null. See workflow.md for full rationale and
-    done-test evidence."""
+    """_postprocess_image_inner: which unit (n). Without it, unit_index is null."""
     if script_class is None:
         _set_issue(
             "adetailer_unit_index",
@@ -411,12 +339,7 @@ def _ensure_adetailer_unit_index_patched(script_class):
 
 
 def _ensure_adetailer_batch_index_patched(script_class):
-    """Patches Script.process_batch (fires once per batch-size iteration) to
-    reset the batch_index counter to 0; the per-image advance piggybacks on
-    the existing reset hook in _ensure_adetailer_reset_patched(). If this
-    fails to attach, the counter never resets, so _get_current_batch_index()
-    reports null rather than a free-running, misleading number - see
-    workflow.md for full rationale and done-test evidence."""
+    """process_batch: the batch place back to 0."""
     global _batch_index_patch_ok
 
     if script_class is None:
@@ -463,24 +386,8 @@ def _ensure_adetailer_batch_index_patched(script_class):
 
 
 # --------------------------------------------------------------------------
-# Stage 2 — tiled upscaler progress
-#
-# upscale_with_model_cpu/gpu (modules/upscaler_utils.py) drive a
-# tqdm.tqdm(total=grid.tile_count, desc=desc, ...) bar, one p.update(1) per
-# completed tile, where desc contains "CPU Composite" or "GPU Composite".
-# Re-implementing that loop ourselves would drift out of sync with Forge's
-# real one, so instead we patch tqdm.tqdm itself and filter by desc - stable
-# across Forge updates, and covers both CPU and GPU Composite for free.
-#
-# update() fires for every progress bar Forge creates (training steps, model
-# loading, etc.), not just tile ones, so it has to stay cheap: one dict
-# lookup via a bool instance attribute, no string work on the hot path.
-#
-# Unlike the ADetailer patch, tqdm is a normal pip package imported the
-# normal way, so it's always in sys.modules once `import tqdm` below runs -
-# no equivalent gotcha here. Confirmed live: GPU Composite runs show up
-# (desc "tiled upscale (GPU Composite)"), current/total track the real tile
-# grid, and the state clears back to inactive once the bar closes.
+# Tiled upscaler progress: Forge's tile loop runs a tqdm bar whose desc holds "CPU Composite" / "GPU Composite", so
+# tqdm itself is patched and only those bars are followed (update() runs for every bar: kept to one attribute look).
 # --------------------------------------------------------------------------
 
 def _ensure_tqdm_patched():
@@ -529,29 +436,8 @@ def _ensure_tqdm_patched():
 
 
 # --------------------------------------------------------------------------
-# Extras-tab stale-adetailer fix
-#
-# adetailer state only resets via ADetailer-Neo's own Script.postprocess_image
-# hook (see _ensure_adetailer_reset_patched), which is part of the
-# txt2img/img2img Script pipeline. The Extras tab doesn't run that pipeline,
-# so a generation with an ADetailer unit followed by an Extras-tab upscale of
-# that same image left adetailer.active/count/unit_index/batch_index frozen
-# at their old values for the entire upscale and after - CONFIRMED live: a
-# real GPU Composite Extras run showed upscale tracking 0->25 correctly while
-# adetailer sat stuck at active:true/count:1/unit_index:0/batch_index:0 the
-# whole time.
-#
-# Fix: patch modules.postprocessing.run_postprocessing - the Extras tab's
-# entry point in the standard A1111/Forge module layout - to clear adetailer
-# state right at the start of every Extras job. Independent of the other
-# adetailer sub-patches (doesn't even require ADetailer-Neo to be installed),
-# so it's tried unconditionally rather than gated behind finding ADetailer's
-# module.
-#
-# LIVE-VERIFIED: run_postprocessing is the right entry point on Forge Neo -
-# repeating the exact scenario above showed adetailer flip to active:false
-# right as the Extras job starts (before upscale even begins tracking tiles)
-# and stay correctly cleared through the whole run. See workflow.md.
+# The Extras tab doesn't run ADetailer's postprocess_image, so the last generation's count stayed through an Extras
+# upscale: cleared when run_postprocessing starts.
 # --------------------------------------------------------------------------
 
 def _ensure_extras_reset_patched():
@@ -595,12 +481,10 @@ def _ensure_extras_reset_patched():
 
 
 # --------------------------------------------------------------------------
-# Stage 3 — the route
+# The route
 # --------------------------------------------------------------------------
 
 def _status_payload():
-    # Retries any not-yet-successful patch on every poll until it attaches
-    # (see _ensure_adetailer_patched's fast-path once fully patched).
     _ensure_adetailer_patched()
     _ensure_tqdm_patched()
     _ensure_extras_reset_patched()

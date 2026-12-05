@@ -17,10 +17,10 @@
 #
 #   POST system/extension {key: "bridge"}  this bridge updated the same way, from its own repo (a git copy only)
 #   POST system/enable {key, on}  one of the extensions below turned on / off in Forge (Forge's own list of turned-off
-#                                extensions, as its Extensions tab; after a restart) (1.5.7)
+#                                extensions, as its Extensions tab; after a restart)
 #   POST system/uninstall {key | copy, permanent}  one of the extensions below, or another copy of this bridge found in
 #                                extensions (only those), moved to the Recycle Bin (permanent: deleted); after a restart.
-#                                Its settings in Forge's config stay (1.5.7)
+#                                Its settings in Forge's config stay
 #
 # Installing and updating follow Forge's Settings > Resolver Bridge > "Allow Resolver to install and update" (on by
 # default; on a public link, --share / --ngrok, "Also on a public link" too, off by default): Forge refuses its own
@@ -214,7 +214,8 @@ def vkey(v):
 _lock = threading.Lock()
 _releases = {}  # owner/repo -> GitHub's releases (from the last check)
 _pending = []   # what was updated since Forge started (shown until a restart)
-_start = {}     # 1.5.7: the turned-off list as Forge started with it (what's loaded now)
+_start = {}     # the turned-off list as Forge started with it (what's loaded now)
+_checked = {"at": 0}
 
 
 def _loaded_off():
@@ -224,7 +225,6 @@ def _loaded_off():
         except Exception:
             return set()
     return _start["off"]
-_checked = {"at": 0}
 
 
 def bridge_version():
@@ -236,9 +236,7 @@ def bridge_version():
 
 
 def _when(t):
-    """An ISO time as a moment, so git's local times (2026-11-29T20:21:00+09:00) and GitHub's UTC ones
-    (2026-11-29T12:10:00Z) compare (1.5.6: compared as text, a release made within 9 hours of the last commit in Japan
-    was taken as older and its notes left out). Unreadable: the start of time."""
+    """An ISO time as a moment, so git's local times and GitHub's UTC ones compare. Unreadable: the start of time."""
     from datetime import datetime, timezone
     try:
         d = datetime.fromisoformat((t or "").strip().replace("Z", "+00:00"))
@@ -316,6 +314,22 @@ def _save_state(d):
         print(f"{TAG} couldn't save state.json: {e}")
 
 
+def _origin(p):
+    """A git copy's origin URL, read from .git/config (git itself only when that can't be read)."""
+    cfg = os.path.join(p, ".git", "config")
+    try:
+        sect = None
+        for line in open(cfg, encoding="utf-8", errors="replace"):
+            t = line.strip()
+            if t.startswith("["):
+                sect = t.replace(" ", "").lower()
+            elif sect == '[remote"origin"]' and "=" in t and t.split("=", 1)[0].strip().lower() == "url":
+                return t.split("=", 1)[1].strip()
+        return ""
+    except OSError:
+        return _try(p, "config", "--get", "remote.origin.url")
+
+
 def _installed(url):
     root = EXT_DIR()
     if not os.path.isdir(root):
@@ -324,9 +338,7 @@ def _installed(url):
     name = want.rsplit("/", 1)[-1]
     for f in sorted(os.listdir(root)):
         p = os.path.join(root, f)
-        if not os.path.isdir(p):
-            continue
-        if os.path.isdir(os.path.join(p, ".git")) and _norm_url(_try(p, "config", "--get", "remote.origin.url")) == want:
+        if os.path.isdir(os.path.join(p, ".git")) and _norm_url(_origin(p)) == want:
             return f
     return name if os.path.isdir(os.path.join(root, name)) else None
 
@@ -387,7 +399,7 @@ def bridge_status(check=False):
     if not os.path.isdir(os.path.join(p, ".git")):
         return dict(out, error="Not a git copy, so it can't be updated from here.")
     out = _git_status(out, p, check)
-    # 1.5.6: the version an update brings, read from GitHub's copy of rb_models.py (the app can show 1.5.4 -> 1.5.5)
+    # The version an update brings, from GitHub's copy of rb_models.py.
     if out.get("count"):
         m = re.search(r'^VERSION = "([^"]+)"', _try(p, "show", "@{u}:scripts/rb_models.py"), re.M)
         if m and m.group(1) != out["version"]:
@@ -396,8 +408,7 @@ def bridge_status(check=False):
 
 
 def _status(check):
-    # Forge, the bridge and each extension at once (1.5.5): a check asks GitHub for each, which one after another took
-    # five fetches' time.
+    # Forge, the bridge and each extension at once (a check asks GitHub for each).
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(max_workers=5) as ex:
         b = ex.submit(bridge_status, check)
@@ -590,9 +601,8 @@ def register(app):
     basic = HTTPBasic(auto_error=False)
     from starlette.concurrency import run_in_threadpool
 
-    # 1.5.5: a route's work (git, deleting through PowerShell, unzipping, fetching a preview) runs off Forge's event loop,
-    # so it no longer holds up Forge's other requests (progress, the app's polls) while it runs; a body that isn't a JSON
-    # object reads as {} rather than failing.
+    # Work runs off Forge's event loop (run_in_threadpool), so it never holds up Forge's other requests; a body that
+    # isn't a JSON object reads as {}.
     async def body(request):
         try:
             b = await request.json()
