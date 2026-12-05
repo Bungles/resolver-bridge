@@ -55,7 +55,7 @@ import traceback
 import uuid
 from urllib.parse import urlparse, urlencode, parse_qsl, urlunparse
 
-VERSION = "1.6.0"
+VERSION = "1.6.1"
 TAG = "[resolver-bridge]"
 KINDS = ("lora", "checkpoint", "adetailer", "embedding", "vae", "text_encoder", "controlnet", "upscaler")
 MODEL_EXT = {
@@ -810,7 +810,7 @@ def _restore():
         saved = json.load(open(DL_STATE, encoding="utf-8"))
     except Exception:
         return
-    n = 0
+    n = paused = 0
     with _jobs_lock:
         for d in saved if isinstance(saved, list) else []:
             if not isinstance(d, dict) or not d.get("id") or d["id"] in _jobs or not allowed_url(str(d.get("_url") or "")):
@@ -837,11 +837,12 @@ def _restore():
             else:
                 part = d["_final"] + ".part"
                 j.update(state="paused", error="Forge restarted", bytes=os.path.getsize(part) if os.path.isfile(part) else 0)
+                paused += 1
             j.pop("needkey", None)
             _jobs[j["id"]] = j
             _order.append(j["id"])
     if n:
-        print(f"{TAG} {n} download(s) from before the restart (unfinished ones paused)")
+        print(f"{TAG} {n} download(s) from before the restart" + (f", {paused} paused (unfinished)" if paused else ""))
 
 
 def resume(jid, key):
