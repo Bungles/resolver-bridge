@@ -2,5 +2,6 @@
 hashes.json
 downloads.json
 state.json
+outputs.jsonl
 __pycache__/
 *.pyc

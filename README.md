@@ -1,13 +1,25 @@
 # Resolver Bridge
 
-A Forge Neo extension for the Resolver Android app. It lets Resolver:
+A Forge Neo extension for the Resolver Android app. Version 1.6.0.
 
-- **Show real progress**: ADetailer detection counts and tiled-upscaler progress (replaces `forge-neo-progress-bridge`).
-- **Manage models**: browse, download, move, rename and delete LoRAs, checkpoints, ADetailer models, embeddings, VAEs,
-  text encoders, ControlNet models and upscalers from Civitai and Hugging Face.
-- **Show images before ADetailer**: the last 24, kept in memory only.
-- **Look after Forge**: restart it, update Forge Neo, and install, update, turn on/off or uninstall the extensions
-  Resolver uses.
+## What it does
+
+- **Real progress**: ADetailer detection counts (how many faces or hands, which pass, which image in the batch) and
+  tiled-upscaler progress, so Resolver can show what Forge is actually doing. Replaces `forge-neo-progress-bridge`.
+- **Models**: browse, download, move, rename and delete LoRAs, checkpoints, ADetailer models, embeddings, VAEs, text
+  encoders, ControlNet models and upscalers, with downloads from Civitai and Hugging Face. Downloads queue one at a
+  time, resume after a restart, are checked against Civitai's checksum, and unzip models that come zipped (also
+  password-locked ones). Forge's own model lists are refreshed after each download.
+- **Images before ADetailer**: the last 24 images as they were before ADetailer changed them, so Resolver can compare
+  (kept in memory only).
+- **Styles upload**: replace Forge's `styles.csv` with Resolver's styles. The old file goes to the Recycle Bin.
+- **Delete originals**: with Resolver's *Delete originals on the PC* on, deleting an image from Resolver's History also
+  deletes the copy Forge saved in its txt2img or img2img output folder.
+- **Error 500 guard**: an unloaded model left in Forge's loaded-model list made images fail with error 500
+  ("'NoneType' object is not callable"), mostly in batches that switch checkpoints. It's taken out first.
+- **Looks after Forge**: restart Forge, update Forge Neo to a newer release (or back to the one before), and install,
+  update, turn on or off, or uninstall the extensions Resolver uses (ADetailer-Neo, sd-forge-couple, Tag Autocomplete
+  Neo). Resolver also hides the options of an extension that's turned off.
 
 ## Install
 
@@ -19,17 +31,20 @@ A Forge Neo extension for the Resolver Android app. It lets Resolver:
 3. Restart Forge Neo.
 
 Installed with git, Resolver keeps it up to date (Config > System Settings > FORGE & EXTENSIONS). Git must be on the PC.
+On first start it installs Send2Trash (Recycle Bin) and pyzipper (password-locked zips).
 
 ## Safety
 
-- **Model files only**: it only touches Forge's own model folders (and folders inside them), and only model files with
+- **Model files only**: it only touches Forge's model folders (and folders inside them), and only model files with
   their info and preview files. Paths that lead anywhere else are refused.
-- **Recycle Bin**: deleted models and uninstalled extensions go to the Recycle Bin, unless you turn on *Delete
-  permanently* in Resolver.
-- **Downloads**: only from Civitai and Hugging Face. Your Civitai key and Hugging Face token are used for the one
-  download and never stored.
-- **Login**: with Forge's `--api-auth`, every route needs the same login. Use it if Forge can be reached from outside
-  your home network.
+- **Outside the model folders**: only Forge's styles file, and images in Forge's txt2img and img2img output folders.
+  An image is deleted only when its generation info is the same as the one deleted in Resolver.
+- **Recycle Bin**: deleted models, uninstalled extensions and replaced styles files go to the Recycle Bin, unless you
+  turn on *Delete permanently* in Resolver. Deleted originals are deleted for good.
+- **Downloads**: only from Civitai and Hugging Face, over https. Your Civitai key and Hugging Face token are used for
+  that one download and never stored or logged.
+- **Login**: with Forge's `--api-auth`, every route needs the same login, except the progress route (it only holds
+  counts). Use `--api-auth` if Forge can be reached from outside your home network.
 - **Updates**: installing and updating can be switched off in Forge's Settings > Resolver Bridge. On a public link
   (`--share` / `--ngrok`) they're off unless you also turn on *Also on a public link*.
 - **Restarting**: only works when Forge was started from `webui.bat` (or `webui-user.bat`).
@@ -40,9 +55,26 @@ Installed with git, Resolver keeps it up to date (Config > System Settings > FOR
 
 In its own folder (not in the repo, so updates keep them):
 
-- `hashes.json`: checksums, so they aren't worked out twice.
+- `hashes.json`: model checksums, so they aren't worked out twice.
 - `downloads.json`: unfinished downloads, so they carry on after a restart.
 - `state.json`: the Forge release to go back to.
+- `outputs.jsonl`: where Forge saved each image, so Resolver can delete the original.
 
 Beside each downloaded model, the same files Civitai Browser Neo writes: `name.json`, `name.api_info.json` and
 `name.preview.<ext>`.
+
+## Routes
+
+All under `/resolver-bridge/` except the first.
+
+| Route | What it does |
+| --- | --- |
+| `GET /forge-neo-progress-bridge/status` | ADetailer counts and upscaler progress |
+| `GET info` | version, model folders, what works, free space |
+| `GET models?kind=` · `GET preview` | the models of a kind, a model's preview |
+| `POST download` · `GET downloads` · `POST downloads/{id}/resume \| cancel \| password` · `POST downloads/clear` | downloads |
+| `POST move` · `rename` · `delete` · `refresh` · `describe` · `unlink` | one model and the files beside it |
+| `GET ad-before?seed=` | the image before ADetailer |
+| `POST styles` | Forge's styles file replaced |
+| `POST outputs/delete` | originals in Forge's output folders deleted |
+| `POST restart` · `GET system` · `POST system/forge \| extension \| install \| enable \| uninstall` | Forge and its extensions |

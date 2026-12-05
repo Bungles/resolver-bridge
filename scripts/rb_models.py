@@ -18,7 +18,7 @@
 #                                    total, speed, error, path, files (what a zip gave); paused: unfinished before
 #                                    a restart (kept in downloads.json beside this folder's hashes.json, without keys)
 #   POST downloads/{id}/password {password}   a locked zip: unzipped with it, or 400 "wrong password" (never kept)
-#   POST downloads/{id}/resume       a download paused by a restart, or one that failed (RETRY, 1.5.2); keys sent
+#   POST downloads/{id}/resume       a download paused by a restart, or one that failed (RETRY); keys sent
 #                                    again as for download
 #   POST downloads/{id}/cancel
 #   POST downloads/clear             forgets finished, failed and cancelled ones
@@ -55,7 +55,7 @@ import traceback
 import uuid
 from urllib.parse import urlparse, urlencode, parse_qsl, urlunparse
 
-VERSION = "1.5.7"
+VERSION = "1.6.0"
 TAG = "[resolver-bridge]"
 KINDS = ("lora", "checkpoint", "adetailer", "embedding", "vae", "text_encoder", "controlnet", "upscaler")
 MODEL_EXT = {
@@ -275,12 +275,11 @@ def _orphans(root, kind, walk=None):
 
 def list_models(kind):
     root = inside(kind, "", True)
-    out, todo = [], []
+    out, todo, seen = [], [], set()
     if not os.path.isdir(root):
         return out
     cache = None
-    # One walk of the folder (1.5.5: it was walked twice), and previews looked up in each folder's own file list rather
-    # than asked of the disk nine times a model.
+    # One walk; previews looked up in each folder's own file list.
     walk = []
     for d, dirs, files in os.walk(root):
         dirs.sort()
@@ -296,6 +295,7 @@ def list_models(kind):
                 st = os.stat(full)
             except OSError:
                 continue
+            seen.add(_key(full, st))
             info = read_json(os.path.join(d, stem(full) + ".json")) or {}
             sha = info.get("sha256") if isinstance(info.get("sha256"), str) and len(info.get("sha256")) == 64 else None
             if not sha:
@@ -313,7 +313,20 @@ def list_models(kind):
                         "sha256": sha.upper() if sha else None, "info": keep,
                         "preview": any(stem(full) + s in here for s in PREVIEW_SUFFIXES)})
     _hash_later(todo)
+    _prune_hashes(root, seen)
     return out
+
+
+def _prune_hashes(root, keep):
+    """The cache's entries under root that aren't one of the files just listed (moved, renamed, changed or gone)."""
+    pre = os.path.normcase(root) + os.sep
+    with _hash_lock:
+        c = _load_cache()
+        drop = [k for k in c if k.split("|", 1)[0].startswith(pre) and k not in keep]
+        if drop:
+            for k in drop:
+                del c[k]
+            _save_cache()
 
 
 def folders(kind):
@@ -694,12 +707,13 @@ PREVIEW_MAX = 20 << 20  # a preview bigger than this (a long animation) isn't ke
 
 
 def _save_preview(url, d, s, label):
+    r = None
     try:
         r = _requests().get(url, timeout=30, headers={"User-Agent": "Resolver-Bridge/" + VERSION}, stream=True)
         ct = (r.headers.get("Content-Type") or "").lower()
         ext = ".jpeg" if "jpeg" in ct else ".webp" if "webp" in ct else ".gif" if "gif" in ct else ".png" if "png" in ct else None
         if r.status_code == 200 and ext:
-            data = b""
+            data = bytearray()
             for chunk in r.iter_content(CHUNK):
                 data += chunk
                 if len(data) > PREVIEW_MAX:
@@ -713,6 +727,12 @@ def _save_preview(url, d, s, label):
             return name
     except Exception:
         print(f"{TAG} preview not saved for {label}: {_say(Exception(traceback.format_exc().splitlines()[-1]))}")
+    finally:
+        try:
+            if r is not None:
+                r.close()
+        except Exception:
+            pass
     return None
 
 # ---------------------------------------------------------------------------
@@ -760,9 +780,8 @@ def _public(job):
     return {k: job.get(k) for k in ("id", "name", "kind", "folder", "state", "bytes", "total", "speed", "error", "path", "files", "added", "finished")}
 
 
-# ---- downloads kept over a restart: queued / running ones come back paused (their .part kept, resumed by the app,
-# which sends its key again: keys are never written), locked zips come back locked, finished ones (a week, until
-# CLEAR) as they were, so the app can still do its part for one that finished while it was closed ----
+# ---- downloads kept over a restart: unfinished ones come back paused (keys are never written; the app sends its key
+# again to resume), locked zips locked, finished ones for a week (or until CLEAR) ----
 _KEEP = ("id", "name", "kind", "folder", "state", "total", "bytes", "path", "files", "added", "finished", "error",
          "_url", "_final", "_sha", "_preview", "_info", "_api_info", "_zip", "_passwords", "_zip_path")
 _persist_lock = threading.Lock()
@@ -797,8 +816,7 @@ def _restore():
             if not isinstance(d, dict) or not d.get("id") or d["id"] in _jobs or not allowed_url(str(d.get("_url") or "")):
                 continue
             try:
-                # still inside a model folder, the file too (a hand-edited or damaged downloads.json is skipped, never
-                # stops the bridge loading: 1.5.5)
+                # still inside a model folder, the file too (a damaged downloads.json is skipped, never stops loading)
                 folder = inside(d.get("kind"), d.get("folder", ""), True)
                 fin = os.path.realpath(str(d.get("_final") or ""))
                 if not d.get("_final") or os.path.dirname(fin) != folder:
@@ -868,7 +886,7 @@ def queue_download(req, key):
     if alt and ("/" in alt or not is_model(kind, alt) or os.path.splitext(alt)[1].lower() != os.path.splitext(filename)[1].lower()):
         alt = ""
     def busy(f):
-        return os.path.exists(f) or any(j["state"] in ("queued", "running") and os.path.normcase(j["_final"]) == os.path.normcase(f) for j in _jobs.values())
+        return os.path.exists(f) or any(j["state"] in ACTIVE and os.path.normcase(j["_final"]) == os.path.normcase(f) for j in _jobs.values())
     with _jobs_lock:
         if not zipped and busy(final) and alt:
             final = os.path.join(dest_dir, alt)
@@ -880,8 +898,8 @@ def queue_download(req, key):
         if os.path.exists(final) and not zipped:
             raise BadRequest(f"already there: {rel_of(kind, final)}")
         for j in _jobs.values():
-            if j["state"] in ("queued", "running") and os.path.normcase(j["_final"]) == os.path.normcase(final):
-                raise BadRequest("already downloading")
+            if j["state"] in ACTIVE and os.path.normcase(j["_final"]) == os.path.normcase(final):
+                raise BadRequest("already downloading" if j["state"] in ("queued", "running") else f"a {j['state']} download has that name")
         job = {"id": uuid.uuid4().hex[:12], "name": req.get("name") or filename, "kind": kind, "folder": folder,
                "state": "queued", "bytes": 0, "total": _int(req.get("size")) or None, "speed": None, "error": None,
                "path": rel_of(kind, final), "added": int(time.time()), "finished": None,
@@ -895,6 +913,9 @@ def queue_download(req, key):
     _start_worker()
     _queue_event.set()
     return _public(job)
+
+
+ACTIVE = ("queued", "running", "paused", "locked")  # their file names are taken
 
 
 def _int(v):
@@ -925,9 +946,9 @@ def _next_job():
 def _work():
     global _worker
     while True:
+        _queue_event.clear()
         job = _next_job()
         if job is None:
-            _queue_event.clear()
             if not _queue_event.wait(30):
                 # Idle: stop, unless something was queued just now (it then starts another worker or finds this one).
                 with _jobs_lock:
@@ -970,36 +991,38 @@ def _download(job):
     if have:
         headers["Range"] = f"bytes={have}-"
     r = rq.get(_with_token(job["_url"], job["_key"]), headers=headers, stream=True, timeout=60, allow_redirects=True)
+    whole = False
+    h = None
     try:
         if r.status_code in (401, 403):
             if hf:
                 raise Exception("Hugging Face refused the download (a gated model: accept its terms on the page and set a token)" if not job["_key"] else "Hugging Face refused the download with this token (accept the model's terms on its page?)")
             raise Exception("Civitai refused the download (needs an API key or sign-in)" if not job["_key"] else "Civitai refused the download with this API key")
         if r.status_code == 416:
-            have = 0
-            os.remove(part)
-            raise Exception("couldn't resume; try again")
-        if r.status_code not in (200, 206):
+            if not (job["total"] and have >= job["total"]):
+                os.remove(part)
+                raise Exception("couldn't resume; try again")
+            whole = True
+        if not whole and r.status_code not in (200, 206):
             raise Exception(f"{src} answered {r.status_code}")
         ctype = (r.headers.get("Content-Type") or "").lower()
-        if "text/html" in ctype:
+        if not whole and "text/html" in ctype:
             raise Exception(f"{src} sent a web page instead of the file (sign-in needed?)")
         if r.status_code == 200 and have:
             have = 0
-        total = r.headers.get("Content-Length")
+        total = None if whole else r.headers.get("Content-Length")
         with _jobs_lock:
             job["total"] = (have + int(total)) if total and total.isdigit() else job["total"]
             job["bytes"] = have
         t0, b0 = time.time(), have
-        # The checksum worked out as it comes in (1.5.5): the whole file isn't read again afterwards (minutes for a
-        # big checkpoint). A resumed one reads what it already has first.
+        # The checksum worked out as it comes in (a resumed one reads what it already has first).
         h = hashlib.sha256() if job["_sha"] else None
         if h and have:
             with open(part, "rb") as g:
                 for b in iter(lambda: g.read(CHUNK), b""):
                     h.update(b)
         with open(part, "ab" if have else "wb") as f:
-            for chunk in r.iter_content(CHUNK):
+            for chunk in ([] if whole else r.iter_content(CHUNK)):
                 if job["_cancel"]:
                     raise Cancelled()
                 if not chunk:
@@ -1120,12 +1143,12 @@ def _unzip(job, path, password):
         for i, n in picks:
             if os.path.exists(os.path.join(dest, n)):
                 raise Exception(f"already there: {rel_of(kind, os.path.join(dest, n))}")
-        done = []
+        done, shas = [], []
         try:
             for i, n in picks:
                 tmp = os.path.join(dest, n + ".rbpart")
                 done.append(tmp)
-                got, limit = 0, i.file_size
+                got, limit, h = 0, i.file_size, hashlib.sha256()
                 try:
                     src = z.open(i, pwd=password.encode("utf-8") if locked else None)
                 except NotImplementedError:
@@ -1148,6 +1171,8 @@ def _unzip(job, path, password):
                         if got > limit:
                             raise Exception("the zip lied about a file's size; not unzipped")
                         f.write(b)
+                        h.update(b)
+                shas.append(h.hexdigest().upper())
         except Exception:
             for t in done:
                 try:
@@ -1156,10 +1181,10 @@ def _unzip(job, path, password):
                     pass
             raise
     out = []
-    for (i, n), tmp in zip(picks, done):
+    for (i, n), tmp, sha in zip(picks, done, shas):
         fin = os.path.join(dest, n)
         os.replace(tmp, fin)
-        out.append(fin)
+        out.append((fin, sha))
     return out
 
 
@@ -1184,8 +1209,7 @@ def _finish_zip(job, path, password):
             job["_zip_path"] = path
         print(f"{TAG} {job['name']}: zip needs a password")
         return
-    for fin in files:
-        sha = sha256_of(fin)
+    for fin, sha in files:
         _write_sidecars(job, fin, sha)
         try:
             st = os.stat(fin)
@@ -1199,7 +1223,7 @@ def _finish_zip(job, path, password):
     except Exception:
         pass
     with _jobs_lock:
-        job["files"] = [rel_of(job["kind"], f) for f in files]
+        job["files"] = [rel_of(job["kind"], f) for f, _ in files]
         job["path"] = job["files"][0]
         job["state"] = "done"
         job["error"] = None
@@ -1271,10 +1295,8 @@ def clear_finished():
     return out
 
 # ---------------------------------------------------------------------------
-# The image before ADetailer (1.5.0): ADetailer-Neo hands it to its own Script.save_image with
-# condition="ad_save_images_before" (only when it changed the image, and only when its "Save images before
-# ADetailer" option is on does it write a file). That call is wrapped to keep the image too: PNG, by its seed, the
-# last AD_BEFORE_MAX (and at most AD_BEFORE_BYTES), in memory only, gone when Forge restarts.
+# The image before ADetailer: ADetailer-Neo's Script.save_image(condition="ad_save_images_before") is wrapped to keep a
+# PNG of it by seed (the last AD_BEFORE_MAX, at most AD_BEFORE_BYTES), in memory only.
 # ---------------------------------------------------------------------------
 AD_BEFORE_MAX = 24
 AD_BEFORE_BYTES = 160 * 1024 * 1024
@@ -1284,7 +1306,7 @@ _ad_patched = False
 
 
 def _ad_script_class():
-    # Forge loads extension scripts without putting them in sys.modules (1.5.3): its own list of loaded scripts first.
+    # Forge loads extension scripts without putting them in sys.modules: its own list of loaded scripts first.
     ok = lambda v: isinstance(v, type) and all(hasattr(v, a) for a in ("save_image", "postprocess_image", "get_seed"))
     try:
         from modules import scripts as forge_scripts
@@ -1345,6 +1367,42 @@ def ad_before_patch():
     return True
 
 
+# ---------------------------------------------------------------------------
+# Forge's loaded-model list: an unloaded model can be left in current_loaded_models with real_model None, and the next
+# cleanup_models_gc() then fails the image (error 500, "'NoneType' object is not callable"). Such entries go first.
+# ---------------------------------------------------------------------------
+_gc_patched = False
+
+
+def gc_patch():
+    global _gc_patched
+    if _gc_patched:
+        return True
+    try:
+        from backend import memory_management as mm
+    except Exception:
+        return False
+    if not getattr(mm, "_resolver_gc", False):
+        orig = mm.cleanup_models_gc
+
+        def cleanup_models_gc(*a, **kw):
+            try:
+                lst = mm.current_loaded_models
+                stale = sum(1 for m in lst if getattr(m, "real_model", 1) is None)
+                if stale:
+                    lst[:] = [m for m in lst if getattr(m, "real_model", 1) is not None]
+                    print(f"{TAG} took {stale} unloaded model entr{'y' if stale == 1 else 'ies'} out of Forge's loaded list")
+            except Exception:
+                print(f"{TAG} couldn't check Forge's loaded models:\n{traceback.format_exc()}")
+            return orig(*a, **kw)
+
+        mm.cleanup_models_gc = cleanup_models_gc
+        mm._resolver_gc = True
+        print(f"{TAG} guarding Forge's loaded-model list")
+    _gc_patched = True
+    return True
+
+
 def ad_before_get(seed):
     with _ad_lock:
         return _ad_before.get(int(seed))
@@ -1363,9 +1421,8 @@ def register(app):
     basic = HTTPBasic(auto_error=False)
     from starlette.concurrency import run_in_threadpool
 
-    # 1.5.5: a route's work (git, deleting through PowerShell, unzipping, fetching a preview) runs off Forge's event loop,
-    # so it no longer holds up Forge's other requests (progress, the app's polls) while it runs; a body that isn't a JSON
-    # object reads as {} rather than failing.
+    # Work runs off Forge's event loop (run_in_threadpool), so it never holds up Forge's other requests; a body that
+    # isn't a JSON object reads as {}.
     async def body(request):
         try:
             b = await request.json()
@@ -1396,9 +1453,9 @@ def register(app):
 
     @app.get(P + "/info", dependencies=dep)
     def _info():
-        return ok(lambda: {"version": VERSION, "roots": roots(), "trash": trash_available(), "kinds": list(KINDS), "aes": aes_available(), "free": free_space(), "adBefore": ad_before_patch()})
+        return ok(lambda: {"version": VERSION, "roots": roots(), "trash": trash_available(), "kinds": list(KINDS), "aes": aes_available(), "free": free_space(), "adBefore": ad_before_patch(), "gcGuard": gc_patch()})
 
-    # The image before ADetailer for an image's seed (1.5.0): PNG, or 404 when it isn't kept.
+    # The image before ADetailer for an image's seed: PNG, or 404 when it isn't kept.
     @app.get(P + "/ad-before", dependencies=dep)
     def _ad_before_route(seed: int):
         def f():
@@ -1500,6 +1557,7 @@ def _on_app_started(_demo, app):
         _restore()
         register(app)
         ad_before_patch()
+        gc_patch()
     except Exception:
         print(f"{TAG} couldn't register the model routes:\n{traceback.format_exc()}")
 
