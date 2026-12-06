@@ -1,6 +1,6 @@
 # Resolver Bridge
 
-A Forge Neo extension for the Resolver Android app. Version 1.6.1.
+A Forge Neo extension for the Resolver Android app. Version 1.6.3.
 
 ## What it does
 
@@ -38,7 +38,8 @@ On first start it installs Send2Trash (Recycle Bin) and pyzipper (password-locke
 - **Model files only**: it only touches Forge's model folders (and folders inside them), and only model files with
   their info and preview files. Paths that lead anywhere else are refused.
 - **Outside the model folders**: only Forge's styles file, and images in Forge's txt2img and img2img output folders.
-  An image is deleted only when its generation info is the same as the one deleted in Resolver.
+  An image is deleted only when its generation info is the same as the one deleted in Resolver (never a copy made in
+  Forge's Extras tab).
 - **Recycle Bin**: deleted models, uninstalled extensions and replaced styles files go to the Recycle Bin, unless you
   turn on *Delete permanently* in Resolver. Deleted originals are deleted for good.
 - **Downloads**: only from Civitai and Hugging Face, over https. Your Civitai key and Hugging Face token are used for

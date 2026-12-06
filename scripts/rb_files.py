@@ -69,9 +69,12 @@ def _out_dirs():
 
 
 def _read_info(path):
-    """An image's generation info, as Forge's PNG Info reads it."""
+    """An image's generation info, as Forge's PNG Info reads it. None for one made in Forge's Extras tab (an upscaled
+    copy keeps its source's info): never taken for the original."""
     from PIL import Image
     with Image.open(path) as im:
+        if "postprocessing" in im.info or "extras" in im.info:
+            return None
         try:
             from modules import images
             g, _ = images.read_info_from_image(im)
@@ -223,18 +226,15 @@ def find_outputs(items):
     dirs = [d for d in OUT_DIRS() if os.path.isdir(d)]
     want = [(str(i.get("params") or ""), str(i.get("seed") or "").strip()) for i in items if isinstance(i, dict) and i.get("params")]
     noted = _noted({_key(t) for t, _ in want})
-    found = []
+    found, images = [], None
     for text, seed in want:
         hits = [p for p in noted.get(_key(text), []) if os.path.isfile(p) and _inside(p, dirs) and _same(p, text)]
         if not hits and seed.lstrip("-").isdigit() and seed != "-1":
+            if images is None:  # the output folders' images, listed once for every image asked about
+                images = [(n, os.path.join(root, n)) for d in dirs for root, _sub, files in os.walk(d)
+                          for n in files if n.lower().endswith(IMAGE_EXT)]
             by_seed = re.compile(r"(?<!\d)" + re.escape(seed) + r"(?!\d)")
-            for d in dirs:
-                for root, _sub, files in os.walk(d):
-                    for n in files:
-                        if by_seed.search(n) and n.lower().endswith(IMAGE_EXT):
-                            p = os.path.join(root, n)
-                            if _same(p, text):
-                                hits.append(p)
+            hits = [p for n, p in images if by_seed.search(n) and _same(p, text)]
         found.extend(h for h in hits if h not in found)
     return found
 
@@ -329,6 +329,8 @@ def _on_app_started(_demo, app):
 
 def _on_image_saved(params):
     info = getattr(params, "pnginfo", None) or {}
+    if "postprocessing" in info or "extras" in info:  # an Extras copy, not the image itself
+        return
     note_saved(getattr(params, "filename", None), info.get("parameters"))
 
 

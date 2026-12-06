@@ -20,15 +20,16 @@
 #   POST downloads/{id}/password {password}   a locked zip: unzipped with it, or 400 "wrong password" (never kept)
 #   POST downloads/{id}/resume       a download paused by a restart, or one that failed (RETRY); keys sent
 #                                    again as for download
-#   POST downloads/{id}/cancel
-#   POST downloads/clear             forgets finished, failed and cancelled ones
+#   POST downloads/{id}/cancel       (a failed one too: its .part goes)
+#   POST downloads/clear             forgets finished, failed and cancelled ones (a failed one's .part goes)
 #   POST move    {kind, path, folder}  the model and the files beside it, to another folder of the same kind
 #   POST rename  {kind, path, name}    the same, a new name (the extension stays)
 #   POST delete  {kind, path}          the same, to the Recycle Bin (send2trash, then PowerShell on Windows); never
 #                                    deleted outright unless permanent: true; the model first (if it can't go, nothing does)
 #   POST refresh {kind}            tells Forge to look at the folder again where its own API can't: VAE / text encoder
-#                                    (Forge's module list), ControlNet, upscalers (ESRGAN), ADetailer (new files added to
-#                                    its model list); lora, checkpoint and embedding have Forge API routes of their own
+#                                    (Forge's module list), ControlNet, upscalers (ESRGAN), ADetailer (its model list:
+#                                    new files added, gone ones taken out; the whole list back as names, exact: true);
+#                                    lora, checkpoint and embedding have Forge API routes of their own
 #   POST describe {kind, path, info?, api_info?, preview_url?}   Civitai's info for a model already there (one added by
 #                                    hand, found on Civitai by its checksum): the .json (blanks filled, what's set kept),
 #                                    .api_info.json, and a preview if it has none
@@ -55,7 +56,7 @@ import traceback
 import uuid
 from urllib.parse import urlparse, urlencode, parse_qsl, urlunparse
 
-VERSION = "1.6.1"
+VERSION = "1.6.3"
 TAG = "[resolver-bridge]"
 KINDS = ("lora", "checkpoint", "adetailer", "embedding", "vae", "text_encoder", "controlnet", "upscaler")
 MODEL_EXT = {
@@ -563,7 +564,8 @@ def _refresh_upscalers():
 
 
 def _refresh_adetailer():
-    """ADetailer reads its folder once, at start; this adds the files it would have found to the list it uses."""
+    """ADetailer reads its folder once, at start; this brings the list it uses up to date: files added, and files in its
+    folder that are gone (renamed, moved, deleted) taken out. Entries for files elsewhere are left as they are."""
     from modules import scripts
     mapping = None
     for d in getattr(scripts, "scripts_data", []):
@@ -575,6 +577,12 @@ def _refresh_adetailer():
     if mapping is None:
         raise BadRequest("ADetailer isn't loaded")
     root = inside("adetailer", "", True)
+    for n, p in list(mapping.items()):
+        try:
+            if isinstance(p, str) and (os.path.realpath(p) + os.sep).startswith(os.path.realpath(root) + os.sep) and not os.path.isfile(p):
+                del mapping[n]
+        except Exception:
+            pass
     for d, dirs, files in os.walk(root):
         for n in sorted(files):
             if is_model("adetailer", n) and n not in mapping:
@@ -638,6 +646,7 @@ def refresh(kind):
     out = {"kind": kind, "refreshed": True}
     if names is not None:
         out["names"] = names
+        out["exact"] = True  # the whole list as it is now (1.6.3), not only what was added
     return out
 
 # ---------------------------------------------------------------------------
@@ -787,8 +796,27 @@ _KEEP = ("id", "name", "kind", "folder", "state", "total", "bytes", "path", "fil
 _persist_lock = threading.Lock()
 
 
+def _drop_part(j):
+    """A failed download's .part (kept for RETRY) removed once the download is forgotten or cancelled, unless another
+    download of that name is using it. Called with _jobs_lock held."""
+    p = j.get("_final")
+    if not p or any(o is not j and o["state"] in ACTIVE and os.path.normcase(o["_final"]) == os.path.normcase(p) for o in _jobs.values()):
+        return
+    try:
+        os.remove(p + ".part")
+    except OSError:
+        pass
+
+
 def _persist():
     with _jobs_lock:
+        # A failed one leaves the kept list after a week: its .part goes then too.
+        week = time.time() - 7 * 86400
+        for i in _order:
+            j = _jobs[i]
+            if j["state"] == "failed" and (j.get("finished") or 0) <= week and not j.get("_part_gone"):
+                _drop_part(j)
+                j["_part_gone"] = True
         keep = [dict({k: _jobs[i].get(k) for k in _KEEP}, needkey=bool(_jobs[i].get("_key")))
                 for i in _order if _jobs[i]["state"] in ("queued", "running", "paused", "locked")
                 or (_jobs[i].get("finished") or 0) > time.time() - 7 * 86400]
@@ -1273,11 +1301,8 @@ def cancel(jid):
                 pass
             j["state"] = "cancelled"
             j["finished"] = int(time.time())
-        elif j["state"] == "paused":
-            try:
-                os.remove(j["_final"] + ".part")
-            except Exception:
-                pass
+        elif j["state"] in ("paused", "failed"):
+            _drop_part(j)
             j["state"] = "cancelled"
             j["finished"] = int(time.time())
         pub = _public(j)
@@ -1289,6 +1314,8 @@ def clear_finished():
     with _jobs_lock:
         for i in list(_order):
             if _jobs[i]["state"] in ("done", "failed", "cancelled"):
+                if _jobs[i]["state"] == "failed":
+                    _drop_part(_jobs[i])
                 _order.remove(i)
                 del _jobs[i]
         out = [_public(_jobs[i]) for i in _order]
