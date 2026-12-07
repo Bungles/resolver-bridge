@@ -8,6 +8,8 @@
 #                                    info (the .json beside it: Civitai ids, base model, activation text...), preview
 #   GET  preview?kind=K&path=P[&w=N]  the preview image beside a model (file response; w: a JPEG N px wide, 16-512)
 #   POST download                    {kind, folder, filename, url, sha256?, size?, preview_url?, info?, api_info?}
+#                                    name_from_download: true: the file takes the name Civitai's download gives
+#                                    it (the API names some files generically, e.g. "LoRA.safetensors")
 #                                    queues a download; X-Civitai-Key header (optional) is used for that download only;
 #                                    Hugging Face (huggingface.co) too, with X-HF-Token (optional, gated models) sent as
 #                                    a Bearer header to huggingface.co only (requests drops it on the redirect to storage)
@@ -54,9 +56,10 @@ import threading
 import time
 import traceback
 import uuid
+import urllib.parse
 from urllib.parse import urlparse, urlencode, parse_qsl, urlunparse
 
-VERSION = "1.6.3"
+VERSION = "1.6.4"
 TAG = "[resolver-bridge]"
 KINDS = ("lora", "checkpoint", "adetailer", "embedding", "vae", "text_encoder", "controlnet", "upscaler")
 MODEL_EXT = {
@@ -792,7 +795,7 @@ def _public(job):
 # ---- downloads kept over a restart: unfinished ones come back paused (keys are never written; the app sends its key
 # again to resume), locked zips locked, finished ones for a week (or until CLEAR) ----
 _KEEP = ("id", "name", "kind", "folder", "state", "total", "bytes", "path", "files", "added", "finished", "error",
-         "_url", "_final", "_sha", "_preview", "_info", "_api_info", "_zip", "_passwords", "_zip_path")
+         "_url", "_final", "_sha", "_preview", "_info", "_api_info", "_zip", "_passwords", "_zip_path", "_rename")
 _persist_lock = threading.Lock()
 
 
@@ -935,7 +938,7 @@ def queue_download(req, key):
                "_url": url, "_key": key or "", "_final": final, "_sha": (req.get("sha256") or "").upper() or None,
                "_preview": prev, "_info": req.get("info") if isinstance(req.get("info"), dict) else None,
                "_api_info": req.get("api_info") if isinstance(req.get("api_info"), dict) else None, "_cancel": False,
-               "_zip": zipped, "_passwords": [str(x)[:128] for x in (req.get("passwords") or []) if x][:8] if isinstance(req.get("passwords"), list) else []}
+               "_zip": zipped, "_rename": bool(req.get("name_from_download")) and not zipped, "_passwords": [str(x)[:128] for x in (req.get("passwords") or []) if x][:8] if isinstance(req.get("passwords"), list) else []}
         _jobs[job["id"]] = job
         _order.append(job["id"])
     _persist()
@@ -1007,6 +1010,46 @@ class Cancelled(Exception):
     pass
 
 
+def _cd_name(cd):
+    """The file name in a Content-Disposition header (filename*= first), or ""."""
+    cd = str(cd or "")
+    m = re.search(r"filename\*\s*=\s*([^']*)'[^']*'([^;]+)", cd, re.I)
+    if m:
+        try:
+            return urllib.parse.unquote(m.group(2).strip().strip('"'), encoding=m.group(1) or "utf-8")
+        except Exception:
+            pass
+    m = re.search(r'filename\s*=\s*"([^"]*)"', cd, re.I) or re.search(r"filename\s*=\s*([^;]+)", cd, re.I)
+    return m.group(1).strip() if m else ""
+
+
+def _name_from_download(job, r, have):
+    """Civitai's API gives some files a generic name ("LoRA.safetensors"); its download carries the real one. With
+    name_from_download the file takes that name once its first answer comes (a taken one gets " (2)"...). Returns the
+    (final, part) paths to write to."""
+    final = job["_final"]
+    with _jobs_lock:
+        job["_rename"] = False
+        n = os.path.basename(_cd_name(r.headers.get("Content-Disposition")).replace("\\", "/"))
+        if not n or BAD_NAME.search(n) or n.startswith(".") or not is_model(job["kind"], n) or n == os.path.basename(final):
+            return final, final + ".part"
+        d = os.path.dirname(final)
+        base, ext = os.path.splitext(n)
+        new, k = os.path.join(d, n), 2
+        while k < 100 and (os.path.exists(new) or any(j is not job and j["state"] in ACTIVE and os.path.normcase(j["_final"]) == os.path.normcase(new) for j in _jobs.values())):
+            new = os.path.join(d, f"{base} ({k}){ext}")
+            k += 1
+        if have:
+            try:
+                os.replace(final + ".part", new + ".part")
+            except OSError:
+                return final, final + ".part"
+        job["_final"] = new
+        job["path"] = rel_of(job["kind"], new)
+    _persist()
+    return new, new + ".part"
+
+
 def _download(job):
     rq = _requests()
     final, part = job["_final"], job["_final"] + ".part"
@@ -1039,6 +1082,8 @@ def _download(job):
             raise Exception(f"{src} sent a web page instead of the file (sign-in needed?)")
         if r.status_code == 200 and have:
             have = 0
+        if job.get("_rename") and not whole:
+            final, part = _name_from_download(job, r, have or (os.path.getsize(part) if os.path.isfile(part) else 0))
         total = None if whole else r.headers.get("Content-Length")
         with _jobs_lock:
             job["total"] = (have + int(total)) if total and total.isdigit() else job["total"]

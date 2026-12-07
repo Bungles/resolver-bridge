@@ -1,6 +1,6 @@
 # Resolver Bridge
 
-A Forge Neo extension for the Resolver Android app. Version 1.6.3.
+A Forge Neo extension for the Resolver Android app. Version 1.6.4.
 
 ## What it does
 
