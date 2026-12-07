@@ -1,6 +1,6 @@
 # Resolver Bridge
 
-A Forge Neo extension for the Resolver Android app. Version 1.6.4.
+A Forge Neo extension for the Resolver Android app. Version 1.6.5.
 
 ## What it does
 
@@ -73,7 +73,7 @@ All under `/resolver-bridge/` except the first.
 | `GET /forge-neo-progress-bridge/status` | ADetailer counts and upscaler progress |
 | `GET info` | version, model folders, what works, free space |
 | `GET models?kind=` · `GET preview` | the models of a kind, a model's preview |
-| `POST download` · `GET downloads` · `POST downloads/{id}/resume \| cancel \| password` · `POST downloads/clear` | downloads |
+| `POST download` · `POST download/name` · `GET downloads` · `POST downloads/{id}/resume \| cancel \| password` · `POST downloads/clear` | downloads |
 | `POST move` · `rename` · `delete` · `refresh` · `describe` · `unlink` | one model and the files beside it |
 | `GET ad-before?seed=` | the image before ADetailer |
 | `POST styles` | Forge's styles file replaced |

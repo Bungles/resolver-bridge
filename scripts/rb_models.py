@@ -16,6 +16,10 @@
 #                                    alt_filename (optional): used when filename is taken, then "name (2)"...
 #                                    a .zip (some models come zipped): its model files are unzipped beside each other and
 #                                    the zip deleted; passwords? (from the model page) are tried on a locked one
+#   POST download/name {kind, folder, url}   the name a Civitai download would get (name_from_download), asked of
+#                                    Civitai without downloading it: from its redirect, else the first answer's headers
+#                                    (closed before the file comes). -> {name, path} as it would be saved (a taken name:
+#                                    " (2)"...), or nulls when Civitai doesn't give one. X-Civitai-Key as for download
 #   GET  downloads                   the queue: id, name, state (queued|running|done|failed|cancelled|locked), bytes,
 #                                    total, speed, error, path, files (what a zip gave); paused: unfinished before
 #                                    a restart (kept in downloads.json beside this folder's hashes.json, without keys)
@@ -59,7 +63,7 @@ import uuid
 import urllib.parse
 from urllib.parse import urlparse, urlencode, parse_qsl, urlunparse
 
-VERSION = "1.6.4"
+VERSION = "1.6.5"
 TAG = "[resolver-bridge]"
 KINDS = ("lora", "checkpoint", "adetailer", "embedding", "vae", "text_encoder", "controlnet", "upscaler")
 MODEL_EXT = {
@@ -1023,6 +1027,66 @@ def _cd_name(cd):
     return m.group(1).strip() if m else ""
 
 
+def _free_name(d, n, job=None):
+    """n in folder d, or "n (2)"... when a file or another active download has it (call with _jobs_lock held)."""
+    base, ext = os.path.splitext(n)
+    new, k = os.path.join(d, n), 2
+    while k < 100 and (os.path.exists(new) or any(j is not job and j["state"] in ACTIVE and os.path.normcase(j["_final"]) == os.path.normcase(new) for j in _jobs.values())):
+        new = os.path.join(d, f"{base} ({k}){ext}")
+        k += 1
+    return new
+
+
+def _name_in_url(url):
+    """The name in a storage link's response-content-disposition (Civitai's redirect to its files), or ""."""
+    try:
+        for k, v in parse_qsl(urlparse(url).query, keep_blank_values=True):
+            if k.lower() == "response-content-disposition":
+                return _cd_name(v)
+    except Exception:
+        pass
+    return ""
+
+
+def download_name(req, key=""):
+    """The name a download with name_from_download would get, without downloading it: Civitai's redirect usually names
+    the file; else the next answer's Content-Disposition, closed before the file comes."""
+    if not isinstance(req, dict):
+        raise BadRequest("expected a JSON object")
+    kind = req.get("kind")
+    dest_dir = inside(kind, req.get("folder"), True)
+    url = str(req.get("url") or "")
+    if not allowed_url(url) or _is_hf(url):
+        raise BadRequest("names are only looked up on Civitai (https)")
+    rq, u, n = _requests(), _with_token(url, key), ""
+    for _hop in range(5):
+        r = rq.get(u, headers={"User-Agent": "Resolver-Bridge/" + VERSION}, stream=True, timeout=15, allow_redirects=False)
+        try:
+            st = r.status_code
+            if st in (401, 403):
+                raise BadRequest("Civitai refused (needs an API key or sign-in)" if not key else "Civitai refused with this API key")
+            if st in (301, 302, 303, 307, 308):
+                loc = r.headers.get("Location") or ""
+                n = _name_in_url(loc)
+                if n or not loc:
+                    break
+                u = urllib.parse.urljoin(u, loc)
+                if urlparse(u).scheme != "https":
+                    break
+                continue
+            if st in (200, 206):
+                n = _cd_name(r.headers.get("Content-Disposition"))
+            break
+        finally:
+            r.close()
+    n = os.path.basename(n.replace("\\", "/"))
+    if not n or BAD_NAME.search(n) or n.startswith(".") or not is_model(kind, n):
+        return {"name": None, "path": None}
+    with _jobs_lock:
+        full = _free_name(dest_dir, n)
+    return {"name": os.path.basename(full), "path": rel_of(kind, full)}
+
+
 def _name_from_download(job, r, have):
     """Civitai's API gives some files a generic name ("LoRA.safetensors"); its download carries the real one. With
     name_from_download the file takes that name once its first answer comes (a taken one gets " (2)"...). Returns the
@@ -1033,12 +1097,7 @@ def _name_from_download(job, r, have):
         n = os.path.basename(_cd_name(r.headers.get("Content-Disposition")).replace("\\", "/"))
         if not n or BAD_NAME.search(n) or n.startswith(".") or not is_model(job["kind"], n) or n == os.path.basename(final):
             return final, final + ".part"
-        d = os.path.dirname(final)
-        base, ext = os.path.splitext(n)
-        new, k = os.path.join(d, n), 2
-        while k < 100 and (os.path.exists(new) or any(j is not job and j["state"] in ACTIVE and os.path.normcase(j["_final"]) == os.path.normcase(new) for j in _jobs.values())):
-            new = os.path.join(d, f"{base} ({k}){ext}")
-            k += 1
+        new = _free_name(os.path.dirname(final), n, job)
         if have:
             try:
                 os.replace(final + ".part", new + ".part")
@@ -1563,6 +1622,11 @@ def register(app):
         b = await body(request)
         key = request.headers.get("X-HF-Token", "") if _is_hf(str(b.get("url") or "")) else request.headers.get("X-Civitai-Key", "")
         return await run_in_threadpool(ok, lambda: queue_download(b, key))
+
+    @app.post(P + "/download/name", dependencies=dep)
+    async def _download_name_route(request: Request):
+        b = await body(request)
+        return await run_in_threadpool(ok, lambda: download_name(b, request.headers.get("X-Civitai-Key", "")))
 
     @app.get(P + "/downloads", dependencies=dep)
     def _downloads():
