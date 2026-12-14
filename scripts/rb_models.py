@@ -63,7 +63,7 @@ import uuid
 import urllib.parse
 from urllib.parse import urlparse, urlencode, parse_qsl, urlunparse
 
-VERSION = "1.6.5"
+VERSION = "1.6.6"
 TAG = "[resolver-bridge]"
 KINDS = ("lora", "checkpoint", "adetailer", "embedding", "vae", "text_encoder", "controlnet", "upscaler")
 MODEL_EXT = {
@@ -983,6 +983,10 @@ def _work():
     global _worker
     while True:
         _queue_event.clear()
+        if _halted:
+            with _jobs_lock:
+                _worker = None
+            return
         job = _next_job()
         if job is None:
             if not _queue_event.wait(30):
@@ -995,6 +999,10 @@ def _work():
         _persist()
         try:
             _download(job)
+        except Halted:
+            with _jobs_lock:
+                _worker = None
+            return
         except Exception as e:
             with _jobs_lock:
                 if job["state"] == "running":
@@ -1012,6 +1020,63 @@ def _say(e):
 
 class Cancelled(Exception):
     pass
+
+
+# A UI reload (Forge's Settings > Reload UI, or Resolver's) loads the scripts again in this same process. This copy's
+# download stops where it is (also from Forge's script-unloaded callback), left "running" in downloads.json: the new
+# copy lists it paused, as after a restart.
+class Halted(Exception):
+    pass
+
+
+_halted = False
+
+
+def halt_downloads(wait=8.0):
+    global _halted
+    _halted = True
+    _queue_event.set()
+    t0 = time.time()
+    while _worker is not None and time.time() - t0 < wait:
+        time.sleep(0.1)
+
+
+def _reload_ui():
+    from modules import shared
+    shared.state.request_restart()
+
+
+def _no_ui():
+    try:
+        from modules import shared
+        return bool(getattr(shared.cmd_opts, "nowebui", False))
+    except Exception:
+        return False
+
+
+RELOAD_UI, NO_UI = _reload_ui, _no_ui
+
+
+# Resolver's ADetailer Max Tabs: the UI is built again (no restart needed). Works however Forge was started, but not
+# with --nowebui (no UI to reload). If the reload can't be asked for, downloads carry on.
+def reload_ui():
+    global _halted
+    if NO_UI():
+        raise BadRequest("Forge runs without its UI (--nowebui), so there's no UI to reload. Restart Forge instead.")
+    print(f"{TAG} reloading Forge's UI for Resolver")
+    halt_downloads()
+
+    def go():
+        global _halted
+        try:
+            RELOAD_UI()
+        except Exception:
+            print(f"{TAG} couldn't reload Forge's UI:\n{traceback.format_exc()}")
+            _halted = False
+            _start_worker()
+            _queue_event.set()
+    threading.Timer(1.0, go).start()
+    return {"reloading": True}
 
 
 def _cd_name(cd):
@@ -1141,6 +1206,8 @@ def _download(job):
             raise Exception(f"{src} sent a web page instead of the file (sign-in needed?)")
         if r.status_code == 200 and have:
             have = 0
+        if _halted:
+            raise Halted()
         if job.get("_rename") and not whole:
             final, part = _name_from_download(job, r, have or (os.path.getsize(part) if os.path.isfile(part) else 0))
         total = None if whole else r.headers.get("Content-Length")
@@ -1158,6 +1225,8 @@ def _download(job):
             for chunk in ([] if whole else r.iter_content(CHUNK)):
                 if job["_cancel"]:
                     raise Cancelled()
+                if _halted:
+                    raise Halted()
                 if not chunk:
                     continue
                 f.write(chunk)
@@ -1506,6 +1575,29 @@ def ad_before_patch():
 _gc_patched = False
 
 
+# What Forge is running with now (Resolver shows when a changed setting still waits for a restart or a UI reload).
+# Resolution Step: read once when Forge starts (modules/ui.py). ADetailer's passes: its UI's tabs, built at start and
+# at each UI reload (its arguments are enable, skip img2img, then one per tab). None when not known.
+def running_res_step():
+    import sys
+    ui = sys.modules.get("modules.ui")
+    try:
+        return int(getattr(ui, "_STEP")) if ui is not None else None
+    except Exception:
+        return None
+
+
+def running_ad_tabs():
+    try:
+        from modules import scripts
+        for s in scripts.scripts_txt2img.alwayson_scripts:
+            if s.title() == "ADetailer" and s.args_to is not None and s.args_from is not None:
+                return max(0, s.args_to - s.args_from - 2)
+    except Exception:
+        pass
+    return None
+
+
 def gc_patch():
     global _gc_patched
     if _gc_patched:
@@ -1585,7 +1677,7 @@ def register(app):
 
     @app.get(P + "/info", dependencies=dep)
     def _info():
-        return ok(lambda: {"version": VERSION, "roots": roots(), "trash": trash_available(), "kinds": list(KINDS), "aes": aes_available(), "free": free_space(), "adBefore": ad_before_patch(), "gcGuard": gc_patch()})
+        return ok(lambda: {"version": VERSION, "roots": roots(), "trash": trash_available(), "kinds": list(KINDS), "aes": aes_available(), "free": free_space(), "adBefore": ad_before_patch(), "gcGuard": gc_patch(), "resStep": running_res_step(), "adTabs": running_ad_tabs()})
 
     # The image before ADetailer for an image's seed: PNG, or 404 when it isn't kept.
     @app.get(P + "/ad-before", dependencies=dep)
@@ -1597,6 +1689,10 @@ def register(app):
                 return JSONResponse({"error": "not kept"}, status_code=404)
             return Response(content=data, media_type="image/png", headers={"Cache-Control": "no-store"})
         return ok(f)
+
+    @app.post(P + "/reload-ui", dependencies=dep)
+    def _reload_ui_route():
+        return ok(reload_ui)
 
     @app.get(P + "/models", dependencies=dep)
     def _models(kind: str):
@@ -1702,6 +1798,8 @@ def _on_app_started(_demo, app):
 try:
     from modules import script_callbacks
     script_callbacks.on_app_started(_on_app_started)
+    # Forge's own Reload UI too: this copy's download stops before the scripts are loaded again.
+    script_callbacks.on_script_unloaded(lambda: halt_downloads(5.0))
 except Exception:
     # Imported outside Forge (tests).
     pass

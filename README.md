@@ -1,6 +1,6 @@
 # Resolver Bridge
 
-A Forge Neo extension for the Resolver Android app. Version 1.6.5.
+A Forge Neo extension for the Resolver Android app. Version 1.6.6.
 
 ## What it does
 
@@ -20,6 +20,8 @@ A Forge Neo extension for the Resolver Android app. Version 1.6.5.
 - **Looks after Forge**: restart Forge, update Forge Neo to a newer release (or back to the one before), and install,
   update, turn on or off, or uninstall the extensions Resolver uses (ADetailer-Neo, sd-forge-couple, Tag Autocomplete
   Neo). Resolver also hides the options of an extension that's turned off.
+- **Forge settings that need a restart**: Resolver can change Forge's Resolution Step and ADetailer's Max Tabs. The
+  bridge says which values Forge is running with, and reloads Forge's UI for Max Tabs (Resolution Step needs a restart).
 
 ## Install
 
