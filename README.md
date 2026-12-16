@@ -10,8 +10,8 @@ A Forge Neo extension for the Resolver Android app. Version 1.6.6.
   encoders, ControlNet models and upscalers, with downloads from Civitai and Hugging Face. Downloads queue one at a
   time, resume after a restart, are checked against Civitai's checksum, and unzip models that come zipped (also
   password-locked ones). Forge's own model lists are refreshed after each download.
-- **Images before ADetailer**: the last 24 images as they were before ADetailer changed them, so Resolver can compare
-  (kept in memory only).
+- **Images before ADetailer**: each image as it was before ADetailer changed it, so Resolver can compare. Resolver
+  fetches it as the image arrives and keeps its own copy; the bridge holds only the last 24 (up to 160 MB), in memory.
 - **Styles upload**: replace Forge's `styles.csv` with Resolver's styles. The old file goes to the Recycle Bin.
 - **Delete originals**: with Resolver's *Delete originals on the PC* on, deleting an image from Resolver's History also
   deletes the copy Forge saved in its txt2img or img2img output folder.
@@ -50,7 +50,8 @@ On first start it installs Send2Trash (Recycle Bin) and pyzipper (password-locke
   counts). Use `--api-auth` if Forge can be reached from outside your home network.
 - **Updates**: installing and updating can be switched off in Forge's Settings > Resolver Bridge. On a public link
   (`--share` / `--ngrok`) they're off unless you also turn on *Also on a public link*.
-- **Restarting**: only works when Forge was started from `webui.bat` (or `webui-user.bat`).
+- **Restarting**: only works when Forge was started from `webui.bat` (or `webui-user.bat`). Reloading Forge's UI works
+  however it was started, but not with `--nowebui`.
 - **What it updates**: Forge Neo's full releases, ADetailer-Neo, sd-forge-couple, Tag Autocomplete Neo and itself.
   Nothing else.
 
@@ -73,11 +74,16 @@ All under `/resolver-bridge/` except the first.
 | Route | What it does |
 | --- | --- |
 | `GET /forge-neo-progress-bridge/status` | ADetailer counts and upscaler progress |
-| `GET info` | version, model folders, what works, free space |
+| `GET info` | version, model folders, what works, free space, the Resolution Step and Max Tabs Forge runs with |
 | `GET models?kind=` · `GET preview` | the models of a kind, a model's preview |
 | `POST download` · `POST download/name` · `GET downloads` · `POST downloads/{id}/resume \| cancel \| password` · `POST downloads/clear` | downloads |
 | `POST move` · `rename` · `delete` · `refresh` · `describe` · `unlink` | one model and the files beside it |
 | `GET ad-before?seed=` | the image before ADetailer |
 | `POST styles` | Forge's styles file replaced |
 | `POST outputs/delete` | originals in Forge's output folders deleted |
+| `POST reload-ui` | Forge's UI reloaded (running downloads paused first) |
 | `POST restart` · `GET system` · `POST system/forge \| extension \| install \| enable \| uninstall` | Forge and its extensions |
+
+## License
+
+MIT. See [LICENSE](LICENSE).
