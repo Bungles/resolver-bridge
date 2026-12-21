@@ -1,11 +1,20 @@
 # Resolver Bridge
 
-A Forge Neo extension for the Resolver Android app. Version 1.6.6.
+A Forge Neo extension for the Resolver Android app. Version 1.7.
 
 ## What it does
 
 - **Real progress**: ADetailer detection counts (how many faces or hands, which pass, which image in the batch) and
   tiled-upscaler progress, so Resolver can show what Forge is actually doing. Replaces `forge-neo-progress-bridge`.
+  Works with ADetailer-Neo and ADetailer Ultimate. With ADetailer Ultimate it also says what each box is (its class),
+  the areas a pass will redraw in order, and which one it's redrawing now.
+- **ADetailer Ultimate extras**: *Group by class* redraws a pass's boxes class by class (the same boxes, in a different
+  order); each detection model's class names, so Resolver can hide class options a model doesn't use and suggest the
+  names it knows; and the inpainting size setting the two ADetailers name differently is kept valid for the one Forge
+  loaded.
+- **Redraw size kept within the picture**: with *Inpaint only masked*, an area as wide or tall as the picture made Forge
+  stretch the picture's edge to fill ADetailer's redraw size. The redraw size is reshaped to fit instead (same area;
+  a width and height set by hand are left alone).
 - **Models**: browse, download, move, rename and delete LoRAs, checkpoints, ADetailer models, embeddings, VAEs, text
   encoders, ControlNet models and upscalers, with downloads from Civitai and Hugging Face. Downloads queue one at a
   time, resume after a restart, are checked against Civitai's checksum, and unzip models that come zipped (also
@@ -18,8 +27,9 @@ A Forge Neo extension for the Resolver Android app. Version 1.6.6.
 - **Error 500 guard**: an unloaded model left in Forge's loaded-model list made images fail with error 500
   ("'NoneType' object is not callable"), mostly in batches that switch checkpoints. It's taken out first.
 - **Looks after Forge**: restart Forge, update Forge Neo to a newer release (or back to the one before), and install,
-  update, turn on or off, or uninstall the extensions Resolver uses (ADetailer-Neo, sd-forge-couple, Tag Autocomplete
-  Neo). Resolver also hides the options of an extension that's turned off.
+  update, turn on or off, or uninstall the extensions Resolver uses (ADetailer-Neo or ADetailer Ultimate,
+  sd-forge-couple, Tag Autocomplete Neo). Only one ADetailer can be on: turning one on turns the other off. Resolver
+  also hides the options of an extension that's turned off.
 - **Forge settings that need a restart**: Resolver can change Forge's Resolution Step and ADetailer's Max Tabs. The
   bridge says which values Forge is running with, and reloads Forge's UI for Max Tabs (Resolution Step needs a restart).
 
@@ -52,8 +62,8 @@ On first start it installs Send2Trash (Recycle Bin) and pyzipper (password-locke
   (`--share` / `--ngrok`) they're off unless you also turn on *Also on a public link*.
 - **Restarting**: only works when Forge was started from `webui.bat` (or `webui-user.bat`). Reloading Forge's UI works
   however it was started, but not with `--nowebui`.
-- **What it updates**: Forge Neo's full releases, ADetailer-Neo, sd-forge-couple, Tag Autocomplete Neo and itself.
-  Nothing else.
+- **What it updates**: Forge Neo's full releases, ADetailer-Neo, ADetailer Ultimate, sd-forge-couple, Tag Autocomplete
+  Neo and itself. Nothing else.
 
 ## Files it keeps
 
@@ -73,12 +83,13 @@ All under `/resolver-bridge/` except the first.
 
 | Route | What it does |
 | --- | --- |
-| `GET /forge-neo-progress-bridge/status` | ADetailer counts and upscaler progress |
-| `GET info` | version, model folders, what works, free space, the Resolution Step and Max Tabs Forge runs with |
+| `GET /forge-neo-progress-bridge/status` | ADetailer counts (with ADetailer Ultimate: classes, the areas in order, the one being redrawn) and upscaler progress |
+| `GET info` | version, model folders, what works, free space, the Resolution Step and Max Tabs Forge runs with, Max Tabs as saved, which ADetailer is loaded |
 | `GET models?kind=` · `GET preview` | the models of a kind, a model's preview |
 | `POST download` · `POST download/name` · `GET downloads` · `POST downloads/{id}/resume \| cancel \| password` · `POST downloads/clear` | downloads |
 | `POST move` · `rename` · `delete` · `refresh` · `describe` · `unlink` | one model and the files beside it |
 | `GET ad-before?seed=` | the image before ADetailer |
+| `GET ad-classes` | each ADetailer Ultimate detection model's classes (or that it takes any class) |
 | `POST styles` | Forge's styles file replaced |
 | `POST outputs/delete` | originals in Forge's output folders deleted |
 | `POST reload-ui` | Forge's UI reloaded (running downloads paused first) |
