@@ -2,8 +2,8 @@
 
 A Forge Neo extension for the Resolver Android app. Version 1.8.
 
-Works with the Resolver fork 8.0 (on Resolver 3.6) or later, and with Resolver 3.3 or later. A phone must be paired with
-the bridge before it can use it (see *Install and pair*).
+Works with Resolver 3.3 or later. A phone must be paired with the bridge before it can use it (see *Install and
+pair*).
 
 ## Thanks
 
@@ -54,8 +54,9 @@ which are your work and are merged into this release so that one bridge serves b
      ```
    - **From the ZIP**: [resolver-bridge.zip](https://github.com/Bungles/resolver-bridge/releases/latest/download/resolver-bridge.zip).
      Extract it into `extensions` and check for `extensions/resolver-bridge/scripts/bridge.py` (if there are two nested
-     `resolver-bridge` folders, move the inner one up). A ZIP install is updated by hand: finish downloads, stop Forge,
-     back up the folder and extract the new ZIP over the same path.
+     `resolver-bridge` folders, move the inner one up). From 1.8.1 a ZIP install checks GitHub's releases and can be
+     updated from the phone like a git one (it downloads the latest release's ZIP). By hand: finish downloads, stop
+     Forge, back up the folder and extract the new ZIP over the same path.
 3. Start Forge Neo with `--listen --api`. On first start it installs Send2Trash (Recycle Bin) and pyzipper
    (password-locked zips).
 4. On the Forge PC, open Forge (`http://127.0.0.1:7860`, or your port) and its **Resolver Bridge** tab. Pick the address
@@ -100,8 +101,9 @@ pairing again. Backups from Resolver include it, in plain text, only when *Keys 
   puts it in the picture's link. The key opens model previews only, lasts ten minutes, works only for the phone it was
   made for, and ends when Forge restarts or the phone is disconnected. It also stands in for Forge's `--api-auth` login
   on that one route, and can show in the Forge console's request log.
-- **Updates from the phone** are refused while the bridge's folder has local changes. They run Git and can install
-  code, so check the sources first.
+- **Updates from the phone** are refused while the bridge's folder has local changes. They run Git (a ZIP install of
+  this bridge downloads its latest release's ZIP from github.com instead) and can install code, so check the sources
+  first. A ZIP update keeps the copy it replaces in `~/.resolver-bridge/<install>/bridge-backup`.
 - **Restarting**: only works when Forge was started from `webui.bat` (or `webui-user.bat`). Reloading Forge's UI works
   however it was started, but not with `--nowebui`.
 - **What it updates**: Forge Neo's full releases, ADetailer-Neo, ADetailer Ultimate, sd-forge-couple, Tag Autocomplete
@@ -109,7 +111,7 @@ pairing again. Backups from Resolver include it, in plain text, only when *Keys 
 
 ## Switching to the stock bridge
 
-Resolver's FORGE & EXTENSIONS window (with updates allowed in the Resolver Bridge tab) can switch this folder to the
+An app can switch this folder (`POST system/bridge-source`, with updates allowed in the Resolver Bridge tab) to the
 stock Resolver Bridge by bojrodev, from his latest release ZIP. The folder keeps its name and its own files, so the
 most recently paired phone stays paired and downloads carry on; this bridge's extras (ADetailer extras, several phones,
 preview links) stop. The copy that was there is kept in `~/.resolver-bridge/<install>/bridge-backup` until the next
@@ -138,7 +140,7 @@ All under `/resolver-bridge/` except the first.
 | --- | --- |
 | `GET /forge-neo-progress-bridge/status` | ADetailer counts (with ADetailer Ultimate: classes, the areas in order, the one being redrawn) and upscaler progress |
 | `POST pair` · `GET /resolver-bridge/desktop` | pairing a phone; the Forge tab's own page |
-| `GET info` | version and pairing; once paired, `build: "bungles"` (how Resolver tells this bridge from the stock one, whatever their version numbers), what the PC allows, what works, ControlNet's unit count (running and saved), free space, the Resolution Step and Max Tabs Forge runs with, Max Tabs as saved, which ADetailer is loaded |
+| `GET info` | version and pairing; once paired, `build: "bungles"` (how an app can tell this bridge from the stock one, whatever their version numbers), what the PC allows, what works, ControlNet's unit count (running and saved), free space, the Resolution Step and Max Tabs Forge runs with, Max Tabs as saved, which ADetailer is loaded |
 | `GET models?kind=` · `GET preview` · `GET preview-key` | the models of a kind, a model's preview, a key for preview links |
 | `POST download` · `POST download/name` · `GET downloads` · `POST downloads/{id}/resume \| cancel \| password` · `POST downloads/clear` | downloads |
 | `POST move` · `rename` · `delete` · `refresh` · `describe` · `unlink` | one model and the files beside it |
@@ -151,8 +153,8 @@ All under `/resolver-bridge/` except the first.
 
 ## Version numbers
 
-`info` gives two: `version` is this bridge's release (1.8), which our Resolver fork checks; `apiVersion` (1.8.1) is the
-feature level the dev's Resolver checks, as his own bridge reports it. Both are right.
+`info` gives two: `version` is this bridge's release (1.8); `apiVersion` (1.8.1) is the feature level Resolver checks,
+as the stock bridge reports it. Both are right.
 
 ## QR codes
 

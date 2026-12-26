@@ -39,6 +39,9 @@ def client():
 
 
 def test_zip_install_reports_manual_update_without_git(monkeypatch, tmp_path):
+    # The stock bridge from its ZIP (ours from the ZIP checks the releases: test_zip_ours_*).
+    (tmp_path / "resolver-bridge" / "scripts").mkdir(parents=True)
+    (tmp_path / "resolver-bridge" / "scripts" / "rb_models.py").write_text('VERSION = "1"\n')
     monkeypatch.setattr(system, "BRIDGE_DIR", lambda: str(tmp_path / "resolver-bridge"))
     monkeypatch.setattr(system, "EXT_DIR", lambda: str(tmp_path))
     monkeypatch.setattr(system, "_git_status", lambda *args: pytest.fail("unexpected Git check"))
@@ -646,3 +649,102 @@ def test_desktop_ipv6_mapped_loopback(client, capsys):
     assert lan.post(DESKTOP, json={"action": "status"}).status_code == 403
     assert "isn't on this PC (from 192.168.1.5)" in capsys.readouterr().out
 
+
+
+# ---- 1.8.1: ours installed from the release ZIP compares itself with the releases and updates from the latest ZIP ----
+def rel(tag, date="2026-12-26T11:05:48Z", body="notes"):
+    return {"tag_name": tag, "published_at": date, "body": body, "draft": False, "prerelease": False}
+
+
+@pytest.fixture
+def zipped(switchable, monkeypatch):
+    ext, p = switchable
+    import shutil as sh
+    sh.rmtree(p / ".git")
+    monkeypatch.setattr(system, "_releases", {})
+    monkeypatch.setattr(system, "_zip_tried", [0.0])
+    monkeypatch.setattr(system, "_git_status", lambda *a: pytest.fail("unexpected Git check"))
+    return ext, p
+
+
+def test_zip_ours_up_to_date(zipped, monkeypatch):
+    calls = []
+    monkeypatch.setattr(system, "GET_JSON", lambda url: calls.append(url) or [rel("v1.8"), rel("v1.7.1", "2026-12-21T00:00:00Z")])
+    s = system.bridge_status()
+    assert calls == ["https://api.github.com/repos/Bungles/resolver-bridge/releases?per_page=40"]
+    assert s["zip"] and not s.get("manualUpdate") and s["count"] == 0 and "latest" not in s and s["releases"] == []
+    assert s["date"] == "2026-12-26T11:05:48Z" and "error" not in s
+    system.bridge_status()
+    assert len(calls) == 1  # read once per Forge start
+    system.bridge_status(check=True)
+    assert len(calls) == 2  # and again on each check
+
+
+def test_zip_ours_newer_release(zipped, monkeypatch):
+    monkeypatch.setattr(system, "GET_JSON", lambda url: [rel("v1.8"), rel("v1.10", "2027-01-05T00:00:00Z", "ten"),
+                                                         rel("v1.9", "2027-01-02T00:00:00Z", "nine"), rel("v2.0-beta", "2027-01-06T00:00:00Z") | {"prerelease": True}])
+    s = system.bridge_status()
+    assert s["count"] == 2 and s["latest"] == "1.10" and [r["tag"] for r in s["releases"]] == ["v1.10", "v1.9"]
+    assert s["releases"][0]["notes"] == "ten"
+
+
+def test_zip_ours_github_down(zipped, monkeypatch):
+    calls = []
+    def down(url):
+        calls.append(url)
+        raise OSError("offline")
+    monkeypatch.setattr(system, "GET_JSON", down)
+    s = system.bridge_status()
+    assert s["zip"] and s["error"] == "COULDN'T CHECK GITHUB" and "count" not in s
+    system.bridge_status()
+    assert len(calls) == 1  # not again for 10 minutes
+    system.bridge_status(check=True)
+    assert len(calls) == 2
+
+
+def test_zip_ours_update(zipped, monkeypatch):
+    ext, p = zipped
+    seen = {}
+    new = {"resolver-bridge/scripts/bridge.py": "ours 1.9", "resolver-bridge/scripts/rb_models.py": 'VERSION = "1.9"\nBUILD = "bungles"\n',
+           "resolver-bridge/README.md": "Resolver Bridge 1.9", "resolver-bridge/hashes.json": "should not replace"}
+    def get(url, headers, timeout=30, preview=False, hosts=None):
+        seen.update(url=url, hosts=hosts)
+        return FakeStream(original_zip(new))
+    monkeypatch.setattr(sec, "safe_get", get)
+    system._releases["Bungles/resolver-bridge"] = [rel("v1.9")]
+    r = system.update_extension("bridge")
+    assert seen == {"url": system.BRIDGE_ZIP, "hosts": {"github.com"}}
+    assert system.BRIDGE_ZIP == "https://github.com/Bungles/resolver-bridge/releases/latest/download/resolver-bridge.zip"
+    assert (p / "scripts" / "bridge.py").read_text() == "ours 1.9" and system.bridge_version() == "1.9"
+    assert (p / "hashes.json").read_text() == "{}" and (p / "downloads.json").exists()  # the bridge's own files kept
+    assert ((sec.STATE / "bridge-backup") / "scripts" / "bridge.py").read_text() == "ours"
+    assert system._pending == ["Resolver Bridge"] and "date" in r
+    assert "Bungles/resolver-bridge" not in system._releases  # read again for the new version
+    assert not [f for f in ext.iterdir() if f.name != "resolver-bridge"]
+
+
+def test_zip_ours_update_fails_safely(zipped, monkeypatch):
+    ext, p = zipped
+    monkeypatch.setattr(sec, "safe_get", lambda *a, **k: FakeStream(b"", 404))
+    with pytest.raises(system.BadRequest, match="GitHub answered 404 for the latest Resolver Bridge ZIP"):
+        system.update_bridge()
+    monkeypatch.setattr(sec, "safe_get", lambda *a, **k: FakeStream(original_zip({"other/readme.txt": "x"})))
+    with pytest.raises(system.BadRequest, match="no scripts/bridge.py"):
+        system.update_bridge()
+    assert (p / "scripts" / "bridge.py").read_text() == "ours" and system._pending == []
+    monkeypatch.setattr(system, "ALLOWED", lambda: False)
+    with pytest.raises(system.BadRequest, match="Resolver Bridge tab"):
+        system.update_bridge()
+
+
+def test_zip_stock_still_manual(zipped, monkeypatch):
+    ext, p = zipped
+    (p / "scripts" / "rb_models.py").write_text('VERSION = "1.8"\n')
+    monkeypatch.setattr(system, "GET_JSON", lambda url: pytest.fail("the stock bridge isn't checked"))
+    s = system.bridge_status(check=True)
+    assert s["manualUpdate"] and "zip" not in s
+    (p / "scripts" / "rb_models.py").write_text('BUILD = "bungles"\n')  # ours, but its version can't be read
+    assert system.bridge_status(check=True)["manualUpdate"]
+    (p / "scripts" / "rb_models.py").write_text('VERSION = "1.8"\n')
+    with pytest.raises(system.BadRequest, match="latest ZIP from the Resolver repository"):
+        system.update_bridge()

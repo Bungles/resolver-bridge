@@ -393,6 +393,36 @@ def _other_copy(q):
         return False
 
 
+BRIDGE_ZIP = "https://github.com/Bungles/resolver-bridge/releases/latest/download/resolver-bridge.zip"
+_zip_tried = [0.0]
+
+
+def _zip_status(out, check):
+    """Ours installed from the release ZIP (1.8.1): compared with the GitHub releases instead of git, and updated from
+    the latest release's ZIP (update_bridge). Read once per Forge start, again on each check, and after a failure only
+    every 10 minutes."""
+    repo = _gh(BRIDGE[2])
+    if check or (repo not in _releases and time.time() - _zip_tried[0] > 600):
+        _zip_tried[0] = time.time()
+        try:
+            _fetch_releases(repo)
+        except Exception:
+            pass
+    rels = _releases.get(repo)
+    out["zip"] = True
+    if rels is None:
+        return dict(out, error="COULDN'T CHECK GITHUB")
+    mine = vkey(out["version"])
+    newer = sorted((r for r in rels if vkey(r.get("tag_name")) > mine), key=lambda r: vkey(r.get("tag_name")), reverse=True)
+    same = [r for r in rels if vkey(r.get("tag_name")) == mine]
+    out.update({"count": len(newer), "releases": [_notes(r) for r in newer]})
+    if newer:
+        out["latest"] = re.sub(r"^[vV]", "", newer[0].get("tag_name") or "")
+    if same and same[0].get("published_at"):
+        out["date"] = same[0]["published_at"]
+    return out
+
+
 def bridge_status(check=False):
     """Like an extension's, for the bridge's own folder; plus any other copy of it in extensions (two copies load twice)."""
     p = BRIDGE_DIR()
@@ -407,7 +437,9 @@ def bridge_status(check=False):
                 out["copies"].append(f)
     if not os.path.isdir(os.path.join(p, ".git")):
         out.pop("repo")
-        return dict(out, manualUpdate=True)
+        if out["source"] != "bungles" or out["version"] == "?":
+            return dict(out, manualUpdate=True)  # the stock bridge (its own ZIP, by hand), or a version that can't be read
+        return _zip_status(out, check)
     out = _git_status(out, p, check)
     # The version an update brings, from GitHub's copy of rb_models.py.
     if out.get("count"):
@@ -520,7 +552,17 @@ def update_bridge():
     with _lock:
         p = BRIDGE_DIR()
         if not os.path.isdir(os.path.join(p, ".git")):
-            raise BadRequest("Update Resolver Bridge on the PC using the latest ZIP from the Resolver repository.")
+            if bridge_source() != "bungles" or bridge_version() == "?":
+                raise BadRequest("Update Resolver Bridge on the PC using the latest ZIP from the Resolver repository.")
+            # Ours from the release ZIP (1.8.1): the latest release's ZIP, swapped in as switch_bridge does.
+            def fill(new, root):
+                os.makedirs(new)
+                _fetch_zip(BRIDGE_ZIP, new, "The latest Resolver Bridge ZIP")
+            backup = _replace_bridge(fill, BRIDGE[1], "updating")
+            _releases.pop(_gh(BRIDGE[2]), None)  # read again with the new version
+            _note(BRIDGE[1])
+            _log(f"{TAG} Resolver Bridge updated from its latest release ZIP (restart to use it); the previous copy is in {backup}")
+            return {"date": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
         _safe_update(p, BRIDGE[2])
         _note(BRIDGE[1])
         _log(f"{TAG} Resolver Bridge updated (restart to use it)")
@@ -572,16 +614,19 @@ def _rm(path):
 
 
 def _fetch_original(dest):
-    r = security.safe_get(SOURCES["original"][1], {"User-Agent": "Resolver-Bridge/" + bridge_version()}, timeout=60,
-                          hosts={"github.com"})
+    _fetch_zip(SOURCES["original"][1], dest, "The stock bridge's ZIP")
+
+
+def _fetch_zip(url, dest, what):
+    r = security.safe_get(url, {"User-Agent": "Resolver-Bridge/" + bridge_version()}, timeout=60, hosts={"github.com"})
     try:
         if r.status_code != 200:
-            raise BadRequest(f"GitHub answered {r.status_code} for the stock bridge's ZIP.")
+            raise BadRequest(f"GitHub answered {r.status_code} for {what[0].lower() + what[1:]}.")
         data = bytearray()
         for chunk in r.iter_content(1 << 16):
             data.extend(chunk)
             if len(data) > ZIP_MAX:
-                raise BadRequest("The stock bridge's ZIP is too large.")
+                raise BadRequest(what + " is too large.")
     finally:
         r.close()
     import io
@@ -589,12 +634,12 @@ def _fetch_original(dest):
     try:
         z = zipfile.ZipFile(io.BytesIO(bytes(data)))
     except zipfile.BadZipFile:
-        raise BadRequest("The stock bridge's ZIP couldn't be read.")
+        raise BadRequest(what + " couldn't be read.")
     names = [n for n in z.namelist() if not n.endswith("/")]
     # The folder holding scripts/bridge.py: the ZIP's top or one folder down.
     tops = [n[:-len("scripts/bridge.py")] for n in names if n.endswith("scripts/bridge.py") and n.count("/") <= 2]
     if not tops:
-        raise BadRequest("The stock bridge's ZIP has no scripts/bridge.py.")
+        raise BadRequest(what + " has no scripts/bridge.py.")
     top = min(tops, key=len)
     total = 0
     for info in z.infolist():
@@ -604,10 +649,10 @@ def _fetch_original(dest):
         rel = n[len(top):]
         parts = rel.replace("\\", "/").split("/")
         if not rel or rel.startswith("/") or ".." in parts or ":" in rel:
-            raise BadRequest("The stock bridge's ZIP has an unsafe path.")
+            raise BadRequest(what + " has an unsafe path.")
         total += info.file_size
         if total > 4 * ZIP_MAX:
-            raise BadRequest("The stock bridge's ZIP is too large.")
+            raise BadRequest(what + " is too large.")
         out = os.path.join(dest, *parts)
         os.makedirs(os.path.dirname(out), exist_ok=True)
         with z.open(info) as src, open(out, "wb") as f:
@@ -619,49 +664,59 @@ def switch_bridge(source):
         raise BadRequest("Unknown bridge source.")
     _need_allowed()
     name, url = SOURCES[source]
+
+    def fill(new, root):
+        if source == "bungles":
+            git(root, "clone", url, new, timeout=600)
+        else:
+            os.makedirs(new)
+            _fetch_original(new)
     with _lock:
-        p, root = BRIDGE_DIR(), EXT_DIR()
-        backup = str(security.STATE / "bridge-backup")
-        tmp = tempfile.mkdtemp(suffix=".resolver-part", dir=root)
-        new = os.path.join(tmp, "new")
-        try:
-            if source == "bungles":
-                git(root, "clone", url, new, timeout=600)
-            else:
-                os.makedirs(new)
-                _fetch_original(new)
-            if not os.path.isfile(os.path.join(new, "scripts", "bridge.py")):
-                raise BadRequest(f"The download of {name} looks incomplete.")
-            # The copy in use, kept outside extensions (Forge would load it there too).
-            _rm(backup)
-            shutil.copytree(p, backup, ignore=shutil.ignore_patterns("__pycache__"), symlinks=True)
-            try:
-                for f in os.listdir(p):
-                    if f not in KEEP:
-                        _rm(os.path.join(p, f))
-                for f in os.listdir(new):
-                    if f not in KEEP:
-                        shutil.move(os.path.join(new, f), os.path.join(p, f))
-            except Exception:
-                # Put the old copy back as it was.
-                for f in os.listdir(p):
-                    if f not in KEEP:
-                        _rm(os.path.join(p, f))
-                for f in os.listdir(backup):
-                    if f not in KEEP:
-                        shutil.copytree(os.path.join(backup, f), os.path.join(p, f), symlinks=True) if os.path.isdir(os.path.join(backup, f)) \
-                            else shutil.copy2(os.path.join(backup, f), os.path.join(p, f))
-                raise
-        except BadRequest:
-            raise
-        except Exception as e:
-            _log(f"{TAG} switching to {name} failed:\n{traceback.format_exc()}")
-            raise BadRequest(f"Couldn't switch to {name}: {e}")
-        finally:
-            _rm(tmp)
+        backup = _replace_bridge(fill, name, "switching to")
         _note(BRIDGE[1])
         _log(f"{TAG} switched to {name} (restart Forge to use it); the previous copy is in {backup}")
         return {"source": source, "backup": backup}
+
+
+def _replace_bridge(fill, name, doing):
+    """The bridge folder's files swapped for a new copy (fill(new, root) puts it in new), keeping the bridge's own files
+    and the folder's name; the copy in use is kept in bridge-backup, and put back if the swap fails. Call with _lock."""
+    p, root = BRIDGE_DIR(), EXT_DIR()
+    backup = str(security.STATE / "bridge-backup")
+    tmp = tempfile.mkdtemp(suffix=".resolver-part", dir=root)
+    new = os.path.join(tmp, "new")
+    try:
+        fill(new, root)
+        if not os.path.isfile(os.path.join(new, "scripts", "bridge.py")):
+            raise BadRequest(f"The download of {name} looks incomplete.")
+        # The copy in use, kept outside extensions (Forge would load it there too).
+        _rm(backup)
+        shutil.copytree(p, backup, ignore=shutil.ignore_patterns("__pycache__"), symlinks=True)
+        try:
+            for f in os.listdir(p):
+                if f not in KEEP:
+                    _rm(os.path.join(p, f))
+            for f in os.listdir(new):
+                if f not in KEEP:
+                    shutil.move(os.path.join(new, f), os.path.join(p, f))
+        except Exception:
+            # Put the old copy back as it was.
+            for f in os.listdir(p):
+                if f not in KEEP:
+                    _rm(os.path.join(p, f))
+            for f in os.listdir(backup):
+                if f not in KEEP:
+                    shutil.copytree(os.path.join(backup, f), os.path.join(p, f), symlinks=True) if os.path.isdir(os.path.join(backup, f)) \
+                        else shutil.copy2(os.path.join(backup, f), os.path.join(p, f))
+            raise
+    except BadRequest:
+        raise
+    except Exception as e:
+        _log(f"{TAG} {doing} {name} failed:\n{traceback.format_exc()}")
+        raise BadRequest(f"Couldn't {'switch to' if doing.startswith('switch') else 'update'} {name}: {e}")
+    finally:
+        _rm(tmp)
+    return backup
 
 
 def update_extension(key):
