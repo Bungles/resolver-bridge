@@ -559,7 +559,8 @@ def update_bridge():
                 os.makedirs(new)
                 _fetch_zip(BRIDGE_ZIP, new, "The latest Resolver Bridge ZIP")
             backup = _replace_bridge(fill, BRIDGE[1], "updating")
-            _releases.pop(_gh(BRIDGE[2]), None)  # read again with the new version
+            # The release list read before stays: the new copy's version is compared with it (UP TO DATE until a newer
+            # release), not reported as unreadable while Forge restarts (1.8.3).
             _note(BRIDGE[1])
             _log(f"{TAG} Resolver Bridge updated from its latest release ZIP (restart to use it); the previous copy is in {backup}")
             return {"date": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}

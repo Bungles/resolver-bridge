@@ -712,6 +712,8 @@ def test_zip_ours_update(zipped, monkeypatch):
         return FakeStream(original_zip(new))
     monkeypatch.setattr(sec, "safe_get", get)
     system._releases["Bungles/resolver-bridge"] = [rel("v1.9")]
+    system._zip_tried[0] = __import__("time").time()  # checked a moment ago
+    monkeypatch.setattr(system, "GET_JSON", lambda url: pytest.fail("not read again straight after the update"))
     r = system.update_extension("bridge")
     assert seen == {"url": system.BRIDGE_ZIP, "hosts": {"github.com"}}
     assert system.BRIDGE_ZIP == "https://github.com/Bungles/resolver-bridge/releases/latest/download/resolver-bridge.zip"
@@ -719,7 +721,8 @@ def test_zip_ours_update(zipped, monkeypatch):
     assert (p / "hashes.json").read_text() == "{}" and (p / "downloads.json").exists()  # the bridge's own files kept
     assert ((sec.STATE / "bridge-backup") / "scripts" / "bridge.py").read_text() == "ours"
     assert system._pending == ["Resolver Bridge"] and "date" in r
-    assert "Bungles/resolver-bridge" not in system._releases  # read again for the new version
+    s = system.bridge_status()  # straight after: compared with the list read before, no GitHub error
+    assert s["version"] == "1.9" and s["count"] == 0 and "error" not in s
     assert not [f for f in ext.iterdir() if f.name != "resolver-bridge"]
 
 
