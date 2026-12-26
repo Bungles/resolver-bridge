@@ -89,7 +89,7 @@ def _log(*a, **k):
         print(msg, file=k.get("file"), end=k.get("end", "\n"))
 
 
-VERSION = "1.8.1"
+VERSION = "1.8.2"
 API_VERSION = "1.8.1"  # What the dev's app checks (his bridge's feature level); VERSION is this bridge's release.
 # Says this is Bungles' bridge, whatever either bridge's version number is (the dev's could also say 1.8 one day).
 # Resolver's fork offers its extras only with it; the dev's bridge never sends it. Read from this file too (rb_system).
@@ -1795,6 +1795,16 @@ def ad_world_exclude(a):
     if not words:
         return None
     names = [str(c) for c in (names_of(str(path)) or [])]
+    # Ultimate's get_model_class_names gives nothing for an open-vocabulary model, so (1.8.2) its classes are read
+    # from the file the way Ultimate reads a refused detector: its pickle read with inert stand-ins, nothing loaded or
+    # run (adetailer.classes._names_from_checkpoint).
+    from_file = getattr(cm, "_names_from_checkpoint", None)
+    if not names and callable(from_file):
+        try:
+            from pathlib import Path
+            names = [str(c) for c in (from_file(Path(str(path))) or [])]
+        except Exception:
+            names = []
     if not names:
         return f"{TAG} EXCLUDE on {model}: its saved classes couldn't be read, so nothing was excluded"
     gone = _excluded_names(words, names)
