@@ -1,11 +1,12 @@
 # resolver-bridge: files on the PC for Resolver: Forge's styles file, and the images Forge saved.
 #
-# Routes (JSON), under /resolver-bridge/, behind Forge's --api-auth when it is set:
+# Routes (JSON), under /resolver-bridge/, require pairing and any configured Forge login (except discovery and pairing):
 #   POST styles {styles: [{name, prompt, negative_prompt}]}   Forge's styles file (the first one it reads) replaced with
 #                                these; the old file goes to the Recycle Bin first (if it can't, nothing changes); Forge
 #                                reads its styles again. -> {count, file}
-#   POST outputs/delete {items: [{params, seed}]}   the images Forge saved in its txt2img / img2img output folders with
-#                                this generation info ("parameters"), deleted for good, with a .txt of the same name
+#   POST outputs/delete {items: [{params, seed}], permanent?}   the images Forge saved in its txt2img / img2img output
+#                                folders with this generation info ("parameters"), recycled (deleted for good with
+#                                permanent: true, when the PC allows permanent deletion), with a .txt of the same name
 #                                beside one. Where Forge saves each image is noted as it saves it (outputs.jsonl beside
 #                                this folder); images saved before are found by the seed in their file name, and only
 #                                deleted when their generation info is the same. -> {deleted, files}
@@ -21,6 +22,7 @@ import re
 import threading
 import traceback
 
+import rb_security as security
 
 def _log(*a, **k):
     """print(), clear of Forge's progress bars: tqdm.write takes the bar off its line, prints, then puts it back, so the
@@ -122,7 +124,7 @@ def _recycle(f):
                            text=True, timeout=60, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         if r.returncode == 0 and not os.path.exists(f):
             return
-    raise BadRequest("couldn't put the old styles file in the Recycle Bin, so nothing was changed")
+    raise BadRequest("couldn't move the file to the Recycle Bin")
 
 
 DATA_DIR, STYLES_FILE, RELOAD_STYLES, OUT_DIRS, READ_INFO, RECYCLE = \
@@ -147,7 +149,9 @@ def write_styles(styles):
     path = STYLES_FILE()
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = path + ".resolver-new"
-    with open(tmp, "w", encoding="utf-8-sig", newline="") as f:
+    if not security.regular(path) or not security.regular(tmp):
+        raise BadRequest("Refusing linked styles file")
+    with open(tmp, "x", encoding="utf-8-sig", newline="") as f:
         w = csv.writer(f)
         w.writerow(["name", "prompt", "negative_prompt"])
         w.writerows(rows)
@@ -180,8 +184,7 @@ def _key(text):
 
 
 def _inside(p, dirs):
-    r = os.path.realpath(p)
-    return any(r == os.path.realpath(d) or r.startswith(os.path.realpath(d) + os.sep) for d in dirs)
+    return security.regular(p) and any(security.within(d, p) for d in dirs)
 
 
 def note_saved(filename, params):
@@ -256,22 +259,25 @@ def find_outputs(items):
                 images = [(n, os.path.join(root, n)) for d in dirs for root, _sub, files in os.walk(d)
                           for n in files if n.lower().endswith(IMAGE_EXT)]
             by_seed = re.compile(r"(?<!\d)" + re.escape(seed) + r"(?!\d)")
-            hits = [p for n, p in images if by_seed.search(n) and _same(p, text)]
+            hits = [p for n, p in images if by_seed.search(n) and _inside(p, dirs) and _same(p, text)]
         found.extend(h for h in hits if h not in found)
     return found
 
 
-def delete_outputs(items):
+def delete_outputs(items, permanent=False):
     if not isinstance(items, list):
         raise BadRequest("items must be a list")
     gone = []
     for p in find_outputs(items):
         try:
-            os.remove(p)
+            if not _inside(p, OUT_DIRS()) or not p.lower().endswith(IMAGE_EXT):
+                continue
+            # Permanent only when the app asks (its Delete permanently switch) and the PC allows it (checked in the route).
+            (os.remove if permanent else RECYCLE)(p)
             gone.append(os.path.basename(p))
             txt = os.path.splitext(p)[0] + ".txt"
-            if os.path.isfile(txt):
-                os.remove(txt)
+            if os.path.isfile(txt) and _inside(txt, OUT_DIRS()):
+                (os.remove if permanent else RECYCLE)(txt)
         except Exception as e:
             _log(f"{TAG} couldn't delete {os.path.basename(p)}: {e}")
     return {"deleted": len(gone), "files": gone}
@@ -280,41 +286,13 @@ def delete_outputs(items):
 # Routes
 # ---------------------------------------------------------------------------
 
-def _api_auth():
-    try:
-        from modules import shared
-        return shared.cmd_opts.api_auth or ""
-    except Exception:
-        return ""
-
-
-API_AUTH = _api_auth
-
-
 def register(app):
-    from secrets import compare_digest
-    from fastapi import Depends, HTTPException, Request
+    from fastapi import Request
     from fastapi.responses import JSONResponse
-    from fastapi.security import HTTPBasic, HTTPBasicCredentials
     from starlette.concurrency import run_in_threadpool
 
-    basic = HTTPBasic(auto_error=False)
-
-    async def body(request):
-        try:
-            b = await request.json()
-        except Exception:
-            return {}
-        return b if isinstance(b, dict) else {}
-
-    def auth(credentials: HTTPBasicCredentials = Depends(basic)):
-        spec = API_AUTH()
-        if not spec:
-            return True
-        users = dict(a.split(":", 1) for a in spec.split(",") if ":" in a)
-        if credentials and credentials.username in users and compare_digest(credentials.password, users[credentials.username]):
-            return True
-        raise HTTPException(status_code=401, detail="Incorrect username or password", headers={"WWW-Authenticate": "Basic"})
+    public, dep = security.dependencies()
+    body = security.body
 
     def ok(fn):
         try:
@@ -323,10 +301,9 @@ def register(app):
             return JSONResponse({"error": str(e)}, status_code=400)
         except Exception as e:
             _log(f"{TAG} error:\n{traceback.format_exc()}")
-            return JSONResponse({"error": str(e) or e.__class__.__name__}, status_code=500)
+            return JSONResponse({"error": "Bridge operation failed. See the Forge console."}, status_code=500)
 
     P = "/resolver-bridge"
-    dep = [Depends(auth)]
 
     @app.post(P + "/styles", dependencies=dep)
     async def _styles(request: Request):
@@ -336,7 +313,10 @@ def register(app):
     @app.post(P + "/outputs/delete", dependencies=dep)
     async def _outputs_delete(request: Request):
         b = await body(request)
-        return await run_in_threadpool(ok, lambda: delete_outputs(b.get("items")))
+        permanent = b.get("permanent") is True
+        if permanent:
+            security.require_permanent()
+        return await run_in_threadpool(ok, lambda: delete_outputs(b.get("items"), permanent))
 
     _log(f"{TAG} file routes registered under {P}/")
 

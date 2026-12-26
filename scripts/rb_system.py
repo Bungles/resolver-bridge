@@ -1,6 +1,6 @@
 # resolver-bridge: Forge itself for Resolver (Config > System Settings: RESTART FORGE, FORGE & EXTENSIONS).
 #
-# Routes (JSON), under /resolver-bridge/, behind Forge's --api-auth when it is set:
+# Routes (JSON), under /resolver-bridge/, require pairing and any configured Forge login (except discovery and pairing):
 #   POST restart                 Forge stops and its webui.bat starts it again (only when started from webui.bat;
 #                                otherwise 400 and nothing happens). Answers first, restarts a second later.
 #   GET  system[?check=1]        what's on the PC: Forge Neo (release, branch, newer releases with their notes), this
@@ -9,10 +9,10 @@
 #                                so updates made another way (the tray, Forge's own tab) show. check=1 also asks GitHub
 #                                (git fetch, GitHub's releases list) first.
 #   POST system/forge {tag}      Forge to that release (full releases on its own branch only); its own files become
-#                                the release's (hand edits to them replaced; files git ignores untouched)
+#                                the release's (requires clean tracked files; files git ignores untouched)
 #   POST system/forge {tag, back: true}  back to the release it was on before its last update from here (kept in
 #                                state.json beside this folder; only while Forge is still on the release it went to)
-#   POST system/extension {key}  one of the extensions below updated (as Forge's Extensions tab: fetch, reset to upstream)
+#   POST system/extension {key}  one of the extensions below updated (as Forge's Extensions tab: fast-forward only)
 #   POST system/install {key}    one of the extensions below installed (git clone into extensions/)
 #
 #   POST system/extension {key: "bridge"}  this bridge updated the same way, from its own repo (a git copy only)
@@ -22,20 +22,19 @@
 #                                extensions (only those), moved to the Recycle Bin (permanent: deleted); after a restart.
 #                                Its settings in Forge's config stay
 #
-# Installing and updating follow Forge's Settings > Resolver Bridge > "Allow Resolver to install and update" (on by
-# default; on a public link, --share / --ngrok, "Also on a public link" too, off by default): Forge refuses its own
-# extension installs when started with --listen, and this gets round that. Only the extensions listed here, this bridge,
-# and Forge's own releases from its own GitHub repo are ever installed or updated.
+# System actions require a paired phone and explicit local permission.
 
 import json
 import os
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 import traceback
 
+import rb_security as security
 
 def _log(*a, **k):
     """print(), clear of Forge's progress bars: tqdm.write takes the bar off its line, prints, then puts it back, so the
@@ -61,10 +60,6 @@ def _log(*a, **k):
 TAG = "[resolver-bridge]"
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATE = os.path.join(os.path.dirname(HERE), "state.json")
-# On by default (Ollie 2026-11-29): a new key, as Forge's settings file can hold the old switch's saved "off". On a public
-# link (--share / --ngrok) a second switch is needed as well, off until turned on at the PC.
-OPT = "resolver_bridge_allow"
-OPT_PUBLIC = "resolver_bridge_allow_public"
 # The extensions Resolver uses: key, name, repo, what the app uses it for.
 EXTS = (
     ("adetailer", "ADetailer-Neo", "https://github.com/Haoming02/ADetailer-Neo", "ADetailer passes"),
@@ -123,10 +118,7 @@ def _public():
 
 
 def _allowed():
-    from modules import shared
-    if not shared.opts.data.get(OPT, True):
-        return False
-    return not PUBLIC() or bool(shared.opts.data.get(OPT_PUBLIC, False))
+    return security.capabilities()["system"]
 
 
 def _disabled():
@@ -179,16 +171,8 @@ def _get_json(url):
     return r.json()
 
 
-def _api_auth():
-    try:
-        from modules import shared
-        return shared.cmd_opts.api_auth or ""
-    except Exception:
-        return ""
-
-
-FORGE_DIR, EXT_DIR, RESTARTABLE, RESTART, ALLOWED, DISABLED, GET_JSON, API_AUTH, PUBLIC = \
-    _forge_dir, _ext_dir, _restartable, _restart, _allowed, _disabled, _get_json, _api_auth, _public
+FORGE_DIR, EXT_DIR, RESTARTABLE, RESTART, ALLOWED, DISABLED, GET_JSON, PUBLIC = \
+    _forge_dir, _ext_dir, _restartable, _restart, _allowed, _disabled, _get_json, _public
 SET_DISABLED, RECYCLE_DIR = _set_disabled, _recycle_dir
 GIT = os.environ.get("GIT", "git")
 
@@ -205,7 +189,7 @@ def git(cwd, *args, timeout=120):
     except FileNotFoundError:
         raise BadRequest("Git isn't installed on the PC (or isn't on its PATH), so nothing can be installed or updated.")
     if r.returncode:
-        raise BadRequest((r.stderr or r.stdout or "git failed").strip().splitlines()[-1][:300])
+        raise BadRequest("Git operation failed. Check the repository on the PC.")
     return r.stdout.strip()
 
 
@@ -413,7 +397,8 @@ def bridge_status(check=False):
     """Like an extension's, for the bridge's own folder; plus any other copy of it in extensions (two copies load twice)."""
     p = BRIDGE_DIR()
     out = {"key": "bridge", "name": BRIDGE[1], "repo": _gh(BRIDGE[2]), "use": BRIDGE[3], "installed": True,
-           "version": bridge_version(), "folder": os.path.basename(p), "copies": []}
+           "version": bridge_version(), "folder": os.path.basename(p), "copies": [], "source": bridge_source(),
+           "sources": list(SOURCES)}
     root = EXT_DIR()
     if os.path.isdir(root):
         for f in sorted(os.listdir(root)):
@@ -421,7 +406,8 @@ def bridge_status(check=False):
             if os.path.isdir(q) and os.path.realpath(q) != os.path.realpath(p) and not f.endswith(".resolver-part") and _other_copy(q):
                 out["copies"].append(f)
     if not os.path.isdir(os.path.join(p, ".git")):
-        return dict(out, error="Not a git copy, so it can't be updated from here.")
+        out.pop("repo")
+        return dict(out, manualUpdate=True)
     out = _git_status(out, p, check)
     # The version an update brings, from GitHub's copy of rb_models.py.
     if out.get("count"):
@@ -445,7 +431,7 @@ def _status(check, rivals=True):
         es = [ex.submit(ext_status, *e, check=check) for e in EXTS]
         xs = [x.result() for x in es]
         xs = [x for x in xs if rivals or x.get("key") not in ASK_FOR or x.get("installed")]
-        return {"restartable": bool(RESTARTABLE()), "allowed": bool(ALLOWED()), "public": bool(PUBLIC()), "bridge": b.result(),
+        return {"restartable": bool(RESTARTABLE()), "allowed": bool(ALLOWED()), "public": bool(PUBLIC()), "capabilities": security.capabilities(), "bridge": b.result(),
                 "forge": f.result(), "extensions": xs, "pending": list(_pending), "checked": _checked["at"]}
 
 
@@ -455,6 +441,8 @@ def status(check=False, rivals=True):
     if not check:
         return _status(False, rivals)
     with _lock:
+        if time.time() - _checked["at"] < 30:
+            return _status(False, rivals)
         _checked["at"] = time.time()
         return _status(True, rivals)
 
@@ -464,10 +452,7 @@ def status(check=False, rivals=True):
 
 def _need_allowed():
     if not ALLOWED():
-        if PUBLIC():
-            raise BadRequest("Forge is on a public link (--share / --ngrok), so installing and updating are off. Turn on "
-                             "\"Also on a public link\" in Forge's Settings > Resolver Bridge to allow them.")
-        raise BadRequest("Turn on \"Allow Resolver to install and update\" in Forge's Settings > Resolver Bridge first.")
+        raise BadRequest("Enable system actions in the Resolver Bridge tab on the PC.")
 
 
 def _note(what):
@@ -480,17 +465,24 @@ def update_forge(tag, back=False):
     with _lock:
         d = FORGE_DIR()
         st = forge_status()
+        if (st.get("repo") or "").lower() != "haoming02/sd-webui-forge-classic":
+            raise BadRequest("Update this Forge distribution on the PC")
         if back:
             if not tag or st.get("previous") != tag:
                 raise BadRequest("Forge Neo can only go back to the release it was on before its last update from here.")
         elif not any(n["tag"] == tag for n in st.get("newer", [])):
             raise BadRequest(f"{tag} isn't a newer Forge Neo release.")
         was = st.get("version") if st.get("version") not in (None, "?") else None  # its release (or the one it's based on)
+        if git(d, "status", "--porcelain", "--untracked-files=no"):
+            raise BadRequest("Save local changes on the PC before updating")
         git(d, "fetch", "origin", f"refs/tags/{tag}:refs/tags/{tag}", timeout=180)
-        # Forge's own files become the release's, as Forge's Extensions tab updates an extension: changes made to them
-        # by hand are replaced. Files git ignores (webui-user.bat, config.json, styles.csv, models, extensions,
-        # outputs, venv) are never touched. The branch moves to the release.
-        git(d, "reset", "--hard", tag, timeout=180)
+        # Advance clean checkouts only. Rollback requires the recorded release.
+        if not back:
+            git(d, "merge", "--ff-only", "refs/tags/" + tag, timeout=180)
+        else:
+            if not st.get("exact"):
+                raise BadRequest("Cannot roll back a modified release")
+            git(d, "reset", "--keep", "refs/tags/" + tag, timeout=180)
         # The release it was on, so it can go back (once); going back forgets it.
         _save_state({} if back else ({"forge_prev": was, "forge_to": tag} if was else {}))
         _note(f"Forge Neo {tag}")
@@ -509,19 +501,167 @@ def _ext(key):
     raise BadRequest(f"unknown extension: {key}")
 
 
+def _safe_update(p, repo):
+    if not security.regular(p) or _norm_url(_origin(p)) != _norm_url(repo):
+        raise BadRequest("Unexpected extension repository")
+    if git(p, "status", "--porcelain", "--untracked-files=no"):
+        raise BadRequest("Save local changes on the PC before updating")
+    upstream = git(p, "rev-parse", "--abbrev-ref", "@{u}")
+    if not upstream.startswith("origin/"):
+        raise BadRequest("The current branch must track origin")
+    git(p, "fetch", "origin", timeout=120)
+    git(p, "merge", "--ff-only", "@{u}")
+
+
 def update_bridge():
-    """fetch + reset to its branch on GitHub, as the extensions; its own files (hashes, downloads, state) aren't in the
+    """Fast-forward to the configured upstream, as the extensions; its own files (hashes, downloads, state) aren't in the
     repo, so they stay. The new code runs after a restart."""
     _need_allowed()
     with _lock:
         p = BRIDGE_DIR()
         if not os.path.isdir(os.path.join(p, ".git")):
-            raise BadRequest("Resolver Bridge isn't a git copy, so it can't be updated from here. Install it with git clone (see its README).")
-        git(p, "fetch", timeout=120)
-        git(p, "reset", "--hard", "@{u}")
+            raise BadRequest("Update Resolver Bridge on the PC using the latest ZIP from the Resolver repository.")
+        _safe_update(p, BRIDGE[2])
         _note(BRIDGE[1])
         _log(f"{TAG} Resolver Bridge updated (restart to use it)")
         return {"date": _try(p, "log", "-1", "--format=%cI")}
+
+
+# ---------------------------------------------------------------------------
+# Which Resolver Bridge (Ollie 2026-12-26): ours from git, or the stock one from the dev's release ZIP. Only these two
+# addresses, only with system actions allowed on the PC. The folder keeps its name and its own files, so the pairing
+# (kept per folder) and downloads carry over; the old copy is kept outside extensions until the next switch.
+# ---------------------------------------------------------------------------
+
+SOURCES = {
+    "bungles": ("Bungles' Resolver Bridge", "https://github.com/Bungles/resolver-bridge"),
+    "original": ("the stock Resolver Bridge",
+                 "https://github.com/bojrodev/Resolver-Stable-Diffusion-Client-for-android/releases/latest/download/resolver-bridge.zip"),
+}
+KEEP = {"hashes.json", "downloads.json", "state.json", "outputs.jsonl"}  # the bridge's own files, not in either copy
+ZIP_MAX = 64 << 20
+
+
+def bridge_source():
+    """bungles for ours, original for the dev's. Ours from 1.8 says BUILD = "bungles" in rb_models.py, so his can use
+    any version number (1, 1.8, 2.0). Without it: our releases before 1.8 (1.5-1.7.x) are ours; anything else is his.
+    A copy that can't be read is ours: this code is answering."""
+    try:
+        src = open(os.path.join(BRIDGE_DIR(), "scripts", "rb_models.py"), encoding="utf-8").read()
+    except Exception:
+        return "bungles"
+    if re.search(r'^BUILD = "bungles"', src, re.M):
+        return "bungles"
+    m = re.search(r'^VERSION = "([^"]+)"', src, re.M)
+    if not m:
+        return "bungles"
+    parts = re.findall(r"\d+", m.group(1))[:2]
+    old_ours = "." in m.group(1) and len(parts) == 2 and (int(parts[0]), int(parts[1])) < (1, 8)
+    return "bungles" if old_ours else "original"
+
+
+def _rm(path):
+    def unlock(fn, p, _):
+        os.chmod(p, 0o700)  # git's read-only pack files on Windows
+        fn(p)
+    if os.path.isdir(path) and not os.path.islink(path):
+        shutil.rmtree(path, onerror=unlock)
+    elif os.path.lexists(path):
+        os.chmod(path, 0o700)
+        os.remove(path)
+
+
+def _fetch_original(dest):
+    r = security.safe_get(SOURCES["original"][1], {"User-Agent": "Resolver-Bridge/" + bridge_version()}, timeout=60,
+                          hosts={"github.com"})
+    try:
+        if r.status_code != 200:
+            raise BadRequest(f"GitHub answered {r.status_code} for the stock bridge's ZIP.")
+        data = bytearray()
+        for chunk in r.iter_content(1 << 16):
+            data.extend(chunk)
+            if len(data) > ZIP_MAX:
+                raise BadRequest("The stock bridge's ZIP is too large.")
+    finally:
+        r.close()
+    import io
+    import zipfile
+    try:
+        z = zipfile.ZipFile(io.BytesIO(bytes(data)))
+    except zipfile.BadZipFile:
+        raise BadRequest("The stock bridge's ZIP couldn't be read.")
+    names = [n for n in z.namelist() if not n.endswith("/")]
+    # The folder holding scripts/bridge.py: the ZIP's top or one folder down.
+    tops = [n[:-len("scripts/bridge.py")] for n in names if n.endswith("scripts/bridge.py") and n.count("/") <= 2]
+    if not tops:
+        raise BadRequest("The stock bridge's ZIP has no scripts/bridge.py.")
+    top = min(tops, key=len)
+    total = 0
+    for info in z.infolist():
+        n = info.filename
+        if info.is_dir() or not n.startswith(top):
+            continue
+        rel = n[len(top):]
+        parts = rel.replace("\\", "/").split("/")
+        if not rel or rel.startswith("/") or ".." in parts or ":" in rel:
+            raise BadRequest("The stock bridge's ZIP has an unsafe path.")
+        total += info.file_size
+        if total > 4 * ZIP_MAX:
+            raise BadRequest("The stock bridge's ZIP is too large.")
+        out = os.path.join(dest, *parts)
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        with z.open(info) as src, open(out, "wb") as f:
+            shutil.copyfileobj(src, f)
+
+
+def switch_bridge(source):
+    if source not in SOURCES:
+        raise BadRequest("Unknown bridge source.")
+    _need_allowed()
+    name, url = SOURCES[source]
+    with _lock:
+        p, root = BRIDGE_DIR(), EXT_DIR()
+        backup = str(security.STATE / "bridge-backup")
+        tmp = tempfile.mkdtemp(suffix=".resolver-part", dir=root)
+        new = os.path.join(tmp, "new")
+        try:
+            if source == "bungles":
+                git(root, "clone", url, new, timeout=600)
+            else:
+                os.makedirs(new)
+                _fetch_original(new)
+            if not os.path.isfile(os.path.join(new, "scripts", "bridge.py")):
+                raise BadRequest(f"The download of {name} looks incomplete.")
+            # The copy in use, kept outside extensions (Forge would load it there too).
+            _rm(backup)
+            shutil.copytree(p, backup, ignore=shutil.ignore_patterns("__pycache__"), symlinks=True)
+            try:
+                for f in os.listdir(p):
+                    if f not in KEEP:
+                        _rm(os.path.join(p, f))
+                for f in os.listdir(new):
+                    if f not in KEEP:
+                        shutil.move(os.path.join(new, f), os.path.join(p, f))
+            except Exception:
+                # Put the old copy back as it was.
+                for f in os.listdir(p):
+                    if f not in KEEP:
+                        _rm(os.path.join(p, f))
+                for f in os.listdir(backup):
+                    if f not in KEEP:
+                        shutil.copytree(os.path.join(backup, f), os.path.join(p, f), symlinks=True) if os.path.isdir(os.path.join(backup, f)) \
+                            else shutil.copy2(os.path.join(backup, f), os.path.join(p, f))
+                raise
+        except BadRequest:
+            raise
+        except Exception as e:
+            _log(f"{TAG} switching to {name} failed:\n{traceback.format_exc()}")
+            raise BadRequest(f"Couldn't switch to {name}: {e}")
+        finally:
+            _rm(tmp)
+        _note(BRIDGE[1])
+        _log(f"{TAG} switched to {name} (restart Forge to use it); the previous copy is in {backup}")
+        return {"source": source, "backup": backup}
 
 
 def update_extension(key):
@@ -534,8 +674,7 @@ def update_extension(key):
         if not f:
             raise BadRequest(f"{name} isn't installed.")
         p = os.path.join(EXT_DIR(), f)
-        git(p, "fetch", timeout=120)
-        git(p, "reset", "--hard", "@{u}")  # as Forge's own Extensions tab updates
+        _safe_update(p, url)  # as Forge's own Extensions tab updates
         _note(name)
         _log(f"{TAG} {name} updated (restart to use it)")
         return {"date": _try(p, "log", "-1", "--format=%cI")}
@@ -549,10 +688,10 @@ def install_extension(key, alone=False):
             raise BadRequest(f"{name} is already installed.")
         root = EXT_DIR()
         folder = url.rstrip("/").rsplit("/", 1)[-1]
-        dest, tmp = os.path.join(root, folder), os.path.join(root, folder + ".resolver-part")
-        if os.path.exists(dest):
+        dest = os.path.join(root, folder)
+        if os.path.lexists(dest):
             raise BadRequest(f"There's already a folder called {folder} in extensions.")
-        shutil.rmtree(tmp, ignore_errors=True)
+        tmp = tempfile.mkdtemp(suffix=".resolver-part", dir=root)
         try:
             git(root, "clone", url, tmp, timeout=600)
             os.replace(tmp, dest)
@@ -626,7 +765,7 @@ def uninstall_extension(key=None, copy=None, permanent=False):
             if not f:
                 raise BadRequest(f"{name} isn't installed.")
         p = os.path.join(root, f)
-        if os.path.dirname(os.path.realpath(p)) != os.path.realpath(root) or os.path.realpath(p) == os.path.realpath(BRIDGE_DIR()):
+        if not security.regular(p) or os.path.dirname(os.path.realpath(p)) != os.path.realpath(root) or os.path.realpath(p) == os.path.realpath(BRIDGE_DIR()):
             raise BadRequest("That folder can't be removed from here.")
         _loaded_off()
         RECYCLE_DIR(p, bool(permanent))
@@ -639,6 +778,7 @@ def uninstall_extension(key=None, copy=None, permanent=False):
 
 
 def restart():
+    _need_allowed()
     if not RESTARTABLE():
         raise BadRequest("Forge wasn't started from webui.bat, so it can't restart itself. Restart it on the PC.")
     _log(f"{TAG} restarting Forge for Resolver")
@@ -650,31 +790,12 @@ def restart():
 # ---------------------------------------------------------------------------
 
 def register(app):
-    from secrets import compare_digest
-    from fastapi import Depends, HTTPException, Request
+    from fastapi import Request
     from fastapi.responses import JSONResponse
-    from fastapi.security import HTTPBasic, HTTPBasicCredentials
-
-    basic = HTTPBasic(auto_error=False)
     from starlette.concurrency import run_in_threadpool
 
-    # Work runs off Forge's event loop (run_in_threadpool), so it never holds up Forge's other requests; a body that
-    # isn't a JSON object reads as {}.
-    async def body(request):
-        try:
-            b = await request.json()
-        except Exception:
-            return {}
-        return b if isinstance(b, dict) else {}
-
-    def auth(credentials: HTTPBasicCredentials = Depends(basic)):
-        spec = API_AUTH()
-        if not spec:
-            return True
-        users = dict(a.split(":", 1) for a in spec.split(",") if ":" in a)
-        if credentials and credentials.username in users and compare_digest(credentials.password, users[credentials.username]):
-            return True
-        raise HTTPException(status_code=401, detail="Incorrect username or password", headers={"WWW-Authenticate": "Basic"})
+    public, dep = security.dependencies()
+    body = security.body
 
     def ok(fn):
         try:
@@ -683,12 +804,11 @@ def register(app):
             return JSONResponse({"error": str(e)}, status_code=400)
         except subprocess.TimeoutExpired:
             return JSONResponse({"error": "git took too long (is GitHub reachable?)"}, status_code=500)
-        except Exception as e:
+        except Exception:
             _log(f"{TAG} error:\n{traceback.format_exc()}")
-            return JSONResponse({"error": str(e) or e.__class__.__name__}, status_code=500)
+            return JSONResponse({"error": "Bridge operation failed. See the Forge console."}, status_code=500)
 
     P = "/resolver-bridge"
-    dep = [Depends(auth)]
 
     @app.post(P + "/restart", dependencies=dep)
     def _restart_route():
@@ -702,6 +822,11 @@ def register(app):
     async def _forge(request: Request):
         b = await body(request)
         return await run_in_threadpool(ok, lambda: update_forge(str(b.get("tag") or ""), b.get("back") is True))
+
+    @app.post(P + "/system/bridge-source", dependencies=dep)
+    async def _bridge_source(request: Request):
+        b = await body(request)
+        return await run_in_threadpool(ok, lambda: switch_bridge(str(b.get("source") or "")))
 
     @app.post(P + "/system/extension", dependencies=dep)
     async def _extension(request: Request):
@@ -721,6 +846,8 @@ def register(app):
     @app.post(P + "/system/uninstall", dependencies=dep)
     async def _uninstall(request: Request):
         b = await body(request)
+        if b.get("permanent") is True:
+            security.require_permanent()
         return await run_in_threadpool(ok, lambda: uninstall_extension(str(b.get("key") or ""), str(b.get("copy") or ""),
                                                                       b.get("permanent") is True))
 
@@ -735,19 +862,8 @@ def _on_app_started(_demo, app):
         _log(f"{TAG} couldn't register the system routes:\n{traceback.format_exc()}")
 
 
-def _on_ui_settings():
-    from modules import shared
-    shared.opts.add_option(OPT, shared.OptionInfo(
-        True, "Allow Resolver to install and update Forge Neo and the extensions Resolver uses",
-        section=("resolver_bridge", "Resolver Bridge")))
-    shared.opts.add_option(OPT_PUBLIC, shared.OptionInfo(
-        False, "Also on a public link (Forge started with --share or --ngrok)",
-        section=("resolver_bridge", "Resolver Bridge")))
-
-
 try:
     from modules import script_callbacks
     script_callbacks.on_app_started(_on_app_started)
-    script_callbacks.on_ui_settings(_on_ui_settings)
 except Exception:
     pass

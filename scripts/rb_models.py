@@ -1,7 +1,7 @@
 # resolver-bridge: model management for Resolver (the Civitai tab, LoRA Manager, Checkpoint window).
 #
-# Routes (JSON unless noted), all under /resolver-bridge/, all behind Forge's --api-auth when it is set:
-#   GET  info                        version, the model roots, what works (trash), free space on each root's drive
+# Routes (JSON unless noted), all under /resolver-bridge/, all require pairing and any configured Forge login (except discovery and pairing):
+#   GET  info                        version, pairing status, what works (trash), free space on each root's drive
 #   GET  models?kind=K               every model file of kind K (lora | checkpoint | adetailer | embedding | vae |
 #                                    text_encoder | controlnet | upscaler): path (relative, "/"),
 #                                    size, mtime, sha256 (from its info file or the hash cache; null until hashed),
@@ -53,12 +53,16 @@
 
 import hashlib
 import json
+from concurrent.futures import Future, ThreadPoolExecutor
 import os
 import re
 import shutil
 import threading
 import time
 import traceback
+
+import rb_security as security
+import rb_desktop
 import uuid
 import urllib.parse
 from urllib.parse import urlparse, urlencode, parse_qsl, urlunparse
@@ -85,7 +89,11 @@ def _log(*a, **k):
         print(msg, file=k.get("file"), end=k.get("end", "\n"))
 
 
-VERSION = "1.7"
+VERSION = "1.8"
+API_VERSION = "1.8.1"  # What the dev's app checks (his bridge's feature level); VERSION is this bridge's release.
+# Says this is Bungles' bridge, whatever either bridge's version number is (the dev's could also say 1.8 one day).
+# Resolver's fork offers its extras only with it; the dev's bridge never sends it. Read from this file too (rb_system).
+BUILD = "bungles"
 TAG = "[resolver-bridge]"
 KINDS = ("lora", "checkpoint", "adetailer", "embedding", "vae", "text_encoder", "controlnet", "upscaler")
 MODEL_EXT = {
@@ -102,7 +110,6 @@ MODEL_EXT = {
 SIDE_SUFFIXES = (".json", ".api_info.json", ".civitai.info", ".preview.png", ".preview.jpg", ".preview.jpeg",
                  ".preview.webp", ".preview.gif", ".preview.mp4", ".png", ".jpg", ".jpeg", ".webp", ".txt", ".yaml")
 PREVIEW_SUFFIXES = (".preview.png", ".preview.jpg", ".preview.jpeg", ".preview.webp", ".preview.gif", ".png", ".jpg", ".jpeg", ".webp")
-DOWNLOAD_HOSTS = ("civitai.com", "civitai.red", "civitai.green", "huggingface.co")
 UNZIP_MAX = 16 << 30  # bytes a zip may unzip to in all (a zip bomb stops here)
 CHUNK = 1 << 20
 HASH_CACHE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "hashes.json")
@@ -131,16 +138,7 @@ def forge_roots():
             "controlnet": os.path.abspath(cn), "upscaler": os.path.abspath(esr)}
 
 
-def forge_api_auth():
-    try:
-        from modules import shared
-        return shared.cmd_opts.api_auth or ""
-    except Exception:
-        return ""
-
-
 ROOTS = forge_roots
-API_AUTH = forge_api_auth
 
 
 def roots():
@@ -159,13 +157,15 @@ BAD_NAME = re.compile(r'[<>:"|?*\x00-\x1f]')
 
 def clean_rel(rel, allow_empty=False):
     """A path relative to a root: "/" separated, no "..", nothing absolute."""
-    rel = str(rel or "").replace("\\", "/").strip().strip("/")
+    rel = str(rel or "").replace("\\", "/")
     if not rel:
         if allow_empty:
             return ""
         raise BadRequest("no path")
     parts = rel.split("/")
     for p in parts:
+        if re.fullmatch(r"CON|PRN|AUX|NUL|COM[1-9\u00b9\u00b2\u00b3]|LPT[1-9\u00b9\u00b2\u00b3]", p.split(".")[0].rstrip(), re.I):
+            raise BadRequest("Reserved file name")
         if p in ("", ".", "..") or BAD_NAME.search(p) or p != p.strip() or p.endswith("."):
             raise BadRequest(f"bad path: {rel}")
     return "/".join(parts)
@@ -176,15 +176,15 @@ def inside(kind, rel, allow_empty=False):
         raise BadRequest(f"bad kind: {kind}")
     root = roots()[kind]
     rel = clean_rel(rel, allow_empty)
-    full = os.path.realpath(os.path.join(root, *rel.split("/"))) if rel else os.path.realpath(root)
     r = os.path.realpath(root)
-    if full != r and not full.startswith(r + os.sep):
+    full = os.path.join(r, *rel.split("/")) if rel else r
+    if not security.within(r, full) or not security.regular(full):
         raise BadRequest(f"outside the {kind} folder: {rel}")
     return full
 
 
 def rel_of(kind, full):
-    return os.path.relpath(full, roots()[kind]).replace(os.sep, "/")
+    return os.path.relpath(full, os.path.realpath(roots()[kind])).replace(os.sep, "/")
 
 
 def is_model(kind, name):
@@ -197,6 +197,12 @@ def stem(full):
     return base[: base.rfind(".")] if "." in base else base
 
 
+def checked(path):
+    if not security.regular(path):
+        raise BadRequest("Refusing linked file")
+    return path
+
+
 def sidecars(full):
     """The files beside a model that belong to it."""
     d, s = os.path.dirname(full), stem(full)
@@ -204,7 +210,7 @@ def sidecars(full):
     for suf in SIDE_SUFFIXES:
         p = os.path.join(d, s + suf)
         if os.path.isfile(p) and p != full:
-            out.append(p)
+            out.append(checked(p))
     return out
 
 # ---------------------------------------------------------------------------
@@ -242,6 +248,8 @@ def _key(full, st):
 
 
 def read_json(p):
+    if not security.regular(p):
+        return None
     try:
         with open(p, "r", encoding="utf-8") as f:
             v = json.load(f)
@@ -303,48 +311,126 @@ def _orphans(root, kind, walk=None):
     return found
 
 
-def list_models(kind):
+# Network shares can need a round trip for each stat and each sidecar.
+# Bound concurrency across all callers. Keep the same link checks on every file.
+_scan_pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="resolver-list")
+_scans = {}
+_scan_history = {}
+
+
+def scan_status():
+    with _scan_lock:
+        return {k: dict(v) for k, v in _scan_history.items()}
+_scan_lock = threading.Lock()
+
+
+def _model_entry(item):
+    d, n, here = item
+    full = os.path.join(d, n)
+    if not security.regular(full):
+        return None
+    try:
+        st = os.stat(full)
+    except OSError:
+        return None
+    side = stem(full) + ".json"
+    info = read_json(os.path.join(d, side)) if os.path.normcase(side) in here else None
+    return full, st, info or {}, here
+
+
+def _registered_checkpoints():
+    """Use only Forge's existing registry. Do not open a symlink target or its sidecars."""
+    try:
+        from modules import sd_models
+        checkpoints = list(sd_models.checkpoints_list.values())
+    except (ImportError, AttributeError):
+        return set()
+    return {os.path.normcase(os.path.abspath(c.filename)) for c in checkpoints if getattr(c, "filename", None)}
+
+
+def list_models(kind, folder_list=None):
     root = inside(kind, "", True)
     out, todo, seen = [], [], set()
     if not os.path.isdir(root):
         return out
     cache = None
-    # One walk; previews looked up in each folder's own file list.
-    walk = []
+    walk, items = [], []
+    if kind == "checkpoint":
+        registered = _registered_checkpoints()
+        configured_root = roots()[kind]
     for d, dirs, files in os.walk(root):
-        dirs.sort()
+        dirs[:] = sorted(n for n in dirs if security.regular(os.path.join(d, n)))
         walk.append((d, dirs, files))
+        if folder_list is not None and d != root:
+            folder_list.append(os.path.relpath(d, root).replace(os.sep, "/"))
+        here = {os.path.normcase(n) for n in files}
+        for name in sorted(files):
+            if not is_model(kind, name):
+                continue
+            if kind == "checkpoint" and os.path.islink(os.path.join(d, name)):
+                rel = os.path.relpath(os.path.join(d, name), root)
+                path = os.path.normcase(os.path.abspath(os.path.join(configured_root, rel)))
+                if path in registered:
+                    out.append({"path": rel.replace(os.sep, "/"), "size": None, "mtime": None,
+                                "sha256": None, "preview": False, "info": {}, "readOnly": True})
+                continue
+            items.append((d, name, here))
     orphans = _orphans(root, kind, walk)
-    for d, dirs, files in walk:
-        here = set(files)
-        for n in sorted(files):
-            if not is_model(kind, n):
-                continue
-            full = os.path.join(d, n)
-            try:
-                st = os.stat(full)
-            except OSError:
-                continue
-            seen.add(_key(full, st))
-            info = read_json(os.path.join(d, stem(full) + ".json")) or {}
-            sha = info.get("sha256") if isinstance(info.get("sha256"), str) and len(info.get("sha256")) == 64 else None
+    # Small folders must not queue behind a large scan on another drive.
+    entries = map(_model_entry, items) if len(items) < 7 else _scan_pool.map(_model_entry, items)
+    for entry in entries:
+        if not entry:
+            continue
+        full, st, info, here = entry
+        seen.add(_key(full, st))
+        sha = info.get("sha256") if isinstance(info.get("sha256"), str) and len(info.get("sha256")) == 64 else None
+        if not sha:
+            if cache is None:
+                with _hash_lock:
+                    cache = dict(_load_cache())
+            sha = cache.get(_key(full, st))
             if not sha:
-                if cache is None:
-                    with _hash_lock:
-                        cache = dict(_load_cache())
-                sha = cache.get(_key(full, st))
-                if not sha:
-                    todo.append(full)
-            if sha and not info.get("modelVersionId") and sha.upper() in orphans:
-                info = orphans[sha.upper()]
-            keep = {k: info[k] for k in ("modelId", "modelVersionId", "baseModel", "sd version", "activation text",
-                                         "activation text groups", "preferred weight", "modelTags", "hfRepo", "hfFile") if k in info}
-            out.append({"path": rel_of(kind, full), "size": st.st_size, "mtime": int(st.st_mtime),
-                        "sha256": sha.upper() if sha else None, "info": keep,
-                        "preview": any(stem(full) + s in here for s in PREVIEW_SUFFIXES)})
+                todo.append(full)
+        if sha and not info.get("modelVersionId") and sha.upper() in orphans:
+            info = orphans[sha.upper()]
+        keep = {k: info[k] for k in ("modelId", "modelVersionId", "baseModel", "sd version", "activation text",
+                                     "activation text groups", "preferred weight", "modelTags", "hfRepo", "hfFile") if k in info}
+        out.append({"path": os.path.relpath(full, root).replace(os.sep, "/"), "size": st.st_size, "mtime": int(st.st_mtime),
+                    "sha256": sha.upper() if sha else None, "info": keep,
+                    "preview": any(os.path.normcase(stem(full) + s) in here for s in PREVIEW_SUFFIXES)})
     _hash_later(todo)
     _prune_hashes(root, seen)
     return out
+
+
+def model_listing(kind):
+    if kind not in KINDS:
+        raise BadRequest("Unknown model type")
+    # Reuse only an in-progress scan. A refresh after completion always scans again.
+    with _scan_lock:
+        scan = _scans.get(kind)
+        owner = scan is None
+        if owner:
+            scan = _scans[kind] = Future()
+            start = time.monotonic()
+            _scan_history[kind] = {"state": "reading"}
+    if not owner:
+        return scan.result()
+    try:
+        dirs = []
+        rows = list_models(kind, dirs)
+        with _scan_lock:
+            _scan_history[kind] = {"state": "done", "count": len(rows), "seconds": round(time.monotonic()-start, 1)}
+        scan.set_result({"kind": kind, "models": rows, "folders": dirs})
+    except BaseException as exc:
+        with _scan_lock:
+            _scan_history[kind] = {"state": "error"}
+        scan.set_exception(exc)
+        raise
+    finally:
+        with _scan_lock:
+            del _scans[kind]
+    return scan.result()
 
 
 def _prune_hashes(root, keep):
@@ -358,16 +444,6 @@ def _prune_hashes(root, keep):
                 del c[k]
             _save_cache()
 
-
-def folders(kind):
-    root = inside(kind, "", True)
-    out = []
-    for d, dirs, _ in os.walk(root):
-        dirs.sort()
-        rel = os.path.relpath(d, root).replace(os.sep, "/")
-        if rel != ".":
-            out.append(rel)
-    return out
 
 # ---------------------------------------------------------------------------
 # Thumbnails: a preview at a given width (JPEG), kept in memory (last 400) while the file is unchanged
@@ -419,6 +495,7 @@ def _relocate(kind, full, dest_dir, new_stem):
     for s in sidecars(full):
         pairs.append((s, os.path.join(dest_dir, new_stem + os.path.basename(s)[len(old_stem):])))
     for a, b in pairs:
+        checked(b)
         if os.path.exists(b) and os.path.normcase(os.path.abspath(a)) != os.path.normcase(os.path.abspath(b)):
             raise BadRequest(f"already there: {os.path.basename(b)}")
     done = []
@@ -482,6 +559,8 @@ def aes_available():
 
 
 def trash_available():
+    if os.name == "nt":
+        return True
     try:
         import send2trash  # noqa: F401
         return True
@@ -512,7 +591,6 @@ def _recycle(f):
         from send2trash import send2trash
     except Exception:
         send2trash = None
-    first = None
     if send2trash:
         try:
             send2trash(f)
@@ -528,28 +606,29 @@ def _recycle(f):
         except Exception as e:
             _log(f"{TAG} PowerShell couldn't recycle {os.path.basename(f)}: {e}")
             raise BadRequest("Windows wouldn't put it in the Recycle Bin (is the file in use? Forge keeps a LoRA open "
-                             f"after using it: try again after a restart): {e}")
+                             "after using it: try again after a restart)")
     if send2trash is None:
-        raise BadRequest("send2trash isn't installed, so nothing was deleted (restart Forge to install it)")
-    raise BadRequest(f"couldn't put it in the trash: {first}")
+        raise BadRequest("send2trash isn't installed, so nothing was deleted")
+    raise BadRequest("Could not move the file to the trash.")
 
 
 def _remove(f):
     """Deleted for good (Resolver's "Delete permanently")."""
     try:
         os.remove(f)
-    except PermissionError as e:
-        raise BadRequest(f"Windows wouldn't delete it (is the file in use? Forge keeps a LoRA open after using it): {e}")
+    except PermissionError:
+        raise BadRequest("Windows refused deletion. Is the file in use?")
 
 
 def delete(kind, path, permanent=False):
     """The model first: if it can't go, nothing does. Then the files beside it; any left are named. To the Recycle Bin,
     or (permanent, asked for by the app) deleted for good."""
     full = _model_at(kind, path)
+    companions = sidecars(full)
     gone = _remove if permanent else _recycle
     gone(full)
     done, left = [os.path.basename(full)], []
-    for f in sidecars(full):
+    for f in companions:
         try:
             gone(f)
             done.append(os.path.basename(f))
@@ -636,6 +715,7 @@ def _refresh_loras():
 
 
 def _refresh_embeddings():
+    # Legacy Forge. Newer Neo instances own the database on the API object.
     from modules import sd_hijack
     sd_hijack.model_hijack.embedding_db.load_textual_inversion_embeddings(force_reload=True)
     return None
@@ -695,12 +775,12 @@ def describe(kind, path, info=None, api_info=None, preview_url=None):
             new[k] = v
     wrote = []
     if new != old:
-        with open(jp, "w", encoding="utf-8") as f:
+        with open(checked(jp), "w", encoding="utf-8") as f:
             json.dump(new, f, indent=4, ensure_ascii=False)
         wrote.append(os.path.basename(jp))
     if isinstance(api_info, dict) and api_info:
         ap = os.path.join(d, s + ".api_info.json")
-        with open(ap, "w", encoding="utf-8") as f:
+        with open(checked(ap), "w", encoding="utf-8") as f:
             json.dump(api_info, f, indent=4, ensure_ascii=False)
         wrote.append(os.path.basename(ap))
     has_preview = any(os.path.isfile(os.path.join(d, s + x)) for x in PREVIEW_SUFFIXES)
@@ -727,7 +807,7 @@ def unlink(kind, path):
         new = {k: v for k, v in old.items() if k not in LINK_KEYS}
         if new != old:
             if any(v not in (None, "", [], {}, 0) for v in new.values()):
-                with open(jp, "w", encoding="utf-8") as f:
+                with open(checked(jp), "w", encoding="utf-8") as f:
                     json.dump(new, f, indent=4, ensure_ascii=False)
             else:
                 os.remove(jp)
@@ -735,7 +815,7 @@ def unlink(kind, path):
     for x in (".api_info.json",) + PREVIEW_SUFFIXES[:5]:
         q = os.path.join(d, s + x)
         if os.path.isfile(q):
-            os.remove(q)
+            os.remove(checked(q))
             removed.append(os.path.basename(q))
     _log(f"{TAG} {kind} {path}: link removed ({', '.join(removed) or 'nothing to remove'})")
     return removed
@@ -747,7 +827,7 @@ PREVIEW_MAX = 20 << 20  # a preview bigger than this (a long animation) isn't ke
 def _save_preview(url, d, s, label):
     r = None
     try:
-        r = _requests().get(url, timeout=30, headers={"User-Agent": "Resolver-Bridge/" + VERSION}, stream=True)
+        r = security.safe_get(url, {"User-Agent": "Resolver-Bridge/" + VERSION}, preview=True)
         ct = (r.headers.get("Content-Type") or "").lower()
         ext = ".jpeg" if "jpeg" in ct else ".webp" if "webp" in ct else ".gif" if "gif" in ct else ".png" if "png" in ct else None
         if r.status_code == 200 and ext:
@@ -760,7 +840,7 @@ def _save_preview(url, d, s, label):
             if not data:
                 return None
             name = s + ".preview" + ext
-            with open(os.path.join(d, name), "wb") as f:
+            with open(checked(os.path.join(d, name)), "wb") as f:
                 f.write(data)
             return name
     except Exception:
@@ -782,23 +862,14 @@ _order = []
 _jobs_lock = threading.Lock()
 _queue_event = threading.Event()
 _worker = None
-REQUESTS = None  # tests can put a fake requests module here
-
-
-def _requests():
-    if REQUESTS is not None:
-        return REQUESTS
-    import requests
-    return requests
 
 
 def allowed_url(url):
     try:
-        u = urlparse(url)
-    except Exception:
+        security.validate(url)
+        return True
+    except (TypeError, ValueError):
         return False
-    host = (u.hostname or "").lower()
-    return u.scheme == "https" and any(host == h or host.endswith("." + h) for h in DOWNLOAD_HOSTS)
 
 
 def _is_hf(url):
@@ -821,7 +892,7 @@ def _public(job):
 # ---- downloads kept over a restart: unfinished ones come back paused (keys are never written; the app sends its key
 # again to resume), locked zips locked, finished ones for a week (or until CLEAR) ----
 _KEEP = ("id", "name", "kind", "folder", "state", "total", "bytes", "path", "files", "added", "finished", "error",
-         "_url", "_final", "_sha", "_preview", "_info", "_api_info", "_zip", "_passwords", "_zip_path", "_rename")
+         "_url", "_final", "_sha", "_preview", "_info", "_api_info", "_zip", "_zip_path", "_rename")
 _persist_lock = threading.Lock()
 
 
@@ -883,7 +954,7 @@ def _restore():
             except Exception:
                 continue
             n += 1
-            j = dict(d, speed=None, _key="", _cancel=False)
+            j = dict(d, _passwords=[], speed=None, _key="", _cancel=False)
             j.setdefault("finished", None)
             if d.get("state") in ("done", "failed", "cancelled"):
                 pass  # finished before the restart: listed as it was (until CLEAR, or a week)
@@ -909,6 +980,8 @@ def resume(jid, key):
             raise BadRequest("no such download")
         if j["state"] not in ("paused", "failed"):
             raise BadRequest("that download isn't paused or failed")
+        if j["state"] == "failed" and sum(x["state"] in ACTIVE for x in _jobs.values()) >= 50:
+            raise BadRequest("Download queue full")
         # A failed one starts again where its .part left off (a checksum or unzip failure removed it: from the start).
         part = j["_final"] + ".part"
         j.update(state="queued", error=None, finished=None, _key=key or "", _cancel=False)
@@ -929,6 +1002,8 @@ def queue_download(req, key):
     if "/" in filename or not (zipped or is_model(kind, filename)):
         raise BadRequest(f"not a {kind} file name: {filename}")
     url = str(req.get("url") or "")
+    if any(k.lower() in ("token", "access_token") for k, _ in parse_qsl(urlparse(url).query)):
+        raise BadRequest("Use a request header for download credentials.")
     if not allowed_url(url):
         raise BadRequest("downloads only come from Civitai or Hugging Face (https)")
     prev = req.get("preview_url")
@@ -946,6 +1021,8 @@ def queue_download(req, key):
     def busy(f):
         return os.path.exists(f) or any(j["state"] in ACTIVE and os.path.normcase(j["_final"]) == os.path.normcase(f) for j in _jobs.values())
     with _jobs_lock:
+        if sum(j["state"] in ACTIVE for j in _jobs.values()) >= 50:
+            raise BadRequest("Download queue full")
         if not zipped and busy(final) and alt:
             final = os.path.join(dest_dir, alt)
             base, ext = os.path.splitext(alt)
@@ -1029,7 +1106,7 @@ def _work():
             with _jobs_lock:
                 if job["state"] == "running":
                     job["state"] = "failed"
-                    job["error"] = _say(e)
+                    job["error"] = "Download failed. Check the Forge console." if isinstance(e, (OSError, ValueError)) else _say(e)
                     job["finished"] = int(time.time())
             _log(f"{TAG} download failed: {job['name']}: {_say(e)}")
         _persist()
@@ -1145,27 +1222,17 @@ def download_name(req, key=""):
     url = str(req.get("url") or "")
     if not allowed_url(url) or _is_hf(url):
         raise BadRequest("names are only looked up on Civitai (https)")
-    rq, u, n = _requests(), _with_token(url, key), ""
-    for _hop in range(5):
-        r = rq.get(u, headers={"User-Agent": "Resolver-Bridge/" + VERSION}, stream=True, timeout=15, allow_redirects=False)
-        try:
-            st = r.status_code
-            if st in (401, 403):
-                raise BadRequest("Civitai refused (needs an API key or sign-in)" if not key else "Civitai refused with this API key")
-            if st in (301, 302, 303, 307, 308):
-                loc = r.headers.get("Location") or ""
-                n = _name_in_url(loc)
-                if n or not loc:
-                    break
-                u = urllib.parse.urljoin(u, loc)
-                if urlparse(u).scheme != "https":
-                    break
-                continue
-            if st in (200, 206):
-                n = _cd_name(r.headers.get("Content-Disposition"))
-            break
-        finally:
-            r.close()
+    try:
+        r = security.safe_get(_with_token(url, key), {"User-Agent": "Resolver-Bridge/" + VERSION}, timeout=15)
+    except ValueError:
+        # A redirect to plain http, another port or too many hops: no name, not an error (the download itself refuses it).
+        return {"name": None, "path": None}
+    try:
+        if r.status_code in (401, 403):
+            raise BadRequest("Civitai refused this download. Check your API key.")
+        n = _cd_name(r.headers.get("Content-Disposition")) or _name_in_url(r.url)
+    finally:
+        r.close()
     n = os.path.basename(n.replace("\\", "/"))
     if not n or BAD_NAME.search(n) or n.startswith(".") or not is_model(kind, n):
         return {"name": None, "path": None}
@@ -1184,7 +1251,7 @@ def _name_from_download(job, r, have):
         n = os.path.basename(_cd_name(r.headers.get("Content-Disposition")).replace("\\", "/"))
         if not n or BAD_NAME.search(n) or n.startswith(".") or not is_model(job["kind"], n) or n == os.path.basename(final):
             return final, final + ".part"
-        new = _free_name(os.path.dirname(final), n, job)
+        new = _free_name(os.path.dirname(final), clean_rel(n), job)
         if have:
             try:
                 os.replace(final + ".part", new + ".part")
@@ -1197,8 +1264,10 @@ def _name_from_download(job, r, have):
 
 
 def _download(job):
-    rq = _requests()
     final, part = job["_final"], job["_final"] + ".part"
+    checked(part)
+    if inside(job["kind"], job["path"]) != final:
+        raise BadRequest("Model folder changed")
     os.makedirs(os.path.dirname(final), exist_ok=True)
     have = os.path.getsize(part) if os.path.isfile(part) else 0
     headers = {"User-Agent": "Resolver-Bridge/" + VERSION}
@@ -1208,7 +1277,7 @@ def _download(job):
         headers["Authorization"] = "Bearer " + job["_key"]
     if have:
         headers["Range"] = f"bytes={have}-"
-    r = rq.get(_with_token(job["_url"], job["_key"]), headers=headers, stream=True, timeout=60, allow_redirects=True)
+    r = security.safe_get(_with_token(job["_url"], job["_key"]), headers, timeout=60)
     whole = False
     h = None
     try:
@@ -1226,6 +1295,10 @@ def _download(job):
         ctype = (r.headers.get("Content-Type") or "").lower()
         if not whole and "text/html" in ctype:
             raise Exception(f"{src} sent a web page instead of the file (sign-in needed?)")
+        if r.status_code == 206:
+            span = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", r.headers.get("Content-Range", ""))
+            if not span or int(span[1]) != have or int(span[2]) + 1 != int(span[3]):
+                raise Exception("Server returned an unexpected download range.")
         if r.status_code == 200 and have:
             have = 0
         if _halted:
@@ -1240,10 +1313,10 @@ def _download(job):
         # The checksum worked out as it comes in (a resumed one reads what it already has first).
         h = hashlib.sha256() if job["_sha"] else None
         if h and have:
-            with open(part, "rb") as g:
+            with open(checked(part), "rb") as g:
                 for b in iter(lambda: g.read(CHUNK), b""):
                     h.update(b)
-        with open(part, "ab" if have else "wb") as f:
+        with open(checked(part), "ab" if have else "wb") as f:
             for chunk in ([] if whole else r.iter_content(CHUNK)):
                 if job["_cancel"]:
                     raise Cancelled()
@@ -1275,6 +1348,8 @@ def _download(job):
             r.close()
         except Exception:
             pass
+    if total and total.isdigit() and have != job["total"]:
+        raise Exception("Download incomplete. Retry to resume.")
     if job["_sha"]:
         got = h.hexdigest().upper()
         if got != job["_sha"]:
@@ -1290,6 +1365,8 @@ def _download(job):
                 pass
             raise
         return
+    if os.path.lexists(final):
+        raise BadRequest("Destination now exists")
     os.replace(part, final)
     _write_sidecars(job)
     _refresh_after(job["kind"])
@@ -1316,10 +1393,10 @@ def _write_sidecars(job, final=None, sha=None):
     if sha:
         info["sha256"] = sha
     if info:
-        with open(os.path.join(d, s + ".json"), "w", encoding="utf-8") as f:
+        with open(checked(os.path.join(d, s + ".json")), "w", encoding="utf-8") as f:
             json.dump(info, f, indent=4, ensure_ascii=False)
     if job["_api_info"]:
-        with open(os.path.join(d, s + ".api_info.json"), "w", encoding="utf-8") as f:
+        with open(checked(os.path.join(d, s + ".api_info.json")), "w", encoding="utf-8") as f:
             json.dump(job["_api_info"], f, indent=4, ensure_ascii=False)
     if job["_preview"]:
         _save_preview(job["_preview"], d, s, job["name"])
@@ -1356,10 +1433,10 @@ def _unzip(job, path, password):
         for i in items:
             n = os.path.basename(i.filename.replace("\\", "/"))
             if n and not n.startswith(".") and not BAD_NAME.search(n) and is_model(kind, n) and n not in [x[1] for x in picks]:
-                picks.append((i, n))
+                picks.append((i, clean_rel(n)))
         if not picks:
             raise Exception(f"no {kind} model in the zip ({', '.join(os.path.basename(i.filename) for i in items[:5]) or 'empty'})")
-        if sum(i.file_size for i, _ in picks) > UNZIP_MAX:
+        if len(picks) > 1024 or sum(i.file_size for i, _ in picks) > UNZIP_MAX:
             raise Exception("the zip unzips to more than 16 GB; not unzipped")
         locked = any(i.flag_bits & 1 for i, _ in picks)
         if locked and not password:
@@ -1371,17 +1448,17 @@ def _unzip(job, path, password):
         try:
             for i, n in picks:
                 tmp = os.path.join(dest, n + ".rbpart")
-                done.append(tmp)
                 got, limit, h = 0, i.file_size, hashlib.sha256()
                 try:
                     src = z.open(i, pwd=password.encode("utf-8") if locked else None)
                 except NotImplementedError:
-                    raise Exception("this zip's encryption needs pyzipper (restart Forge so resolver-bridge can install it)")
+                    raise Exception("this zip's encryption needs pyzipper (install pyzipper locally to read AES archives)")
                 except RuntimeError as e:
                     if _bad_password(e):
                         raise WrongPassword()
                     raise
-                with src, open(tmp, "wb") as f:
+                with src, open(checked(tmp), "xb") as f:
+                    done.append(tmp)
                     while True:
                         try:
                             b = src.read(CHUNK)
@@ -1396,6 +1473,8 @@ def _unzip(job, path, password):
                             raise Exception("the zip lied about a file's size; not unzipped")
                         f.write(b)
                         h.update(b)
+                if got != limit:
+                    raise Exception("Incomplete zip entry")
                 shas.append(h.hexdigest().upper())
         except Exception:
             for t in done:
@@ -1642,7 +1721,8 @@ def ad_before_patch():
 # Group by class (ADetailer Ultimate): a pass sent with "_resolver_group": true redraws its boxes class by class, the
 # class of the first box first, Mask filter's order kept within each class (the same boxes; only the order changes).
 # Ultimate refuses a pass setting it doesn't know (it would skip the pass), so the marker is taken off in
-# Script.process, before Ultimate reads the passes. Resolver sends it only when /info says "adGroup".
+# Script.process, before Ultimate reads the passes (EXCLUDE on World / YOLOE is rewritten there too, see below).
+# Resolver sends it only when /info says "adGroup".
 # ---------------------------------------------------------------------------
 AD_GROUP_KEY = "_resolver_group"
 
@@ -1666,6 +1746,67 @@ def group_by_class(pred):
     return pred
 
 
+# EXCLUDE with YOLO-World / YOLOE (ADetailer Ultimate): Ultimate reads the excluded classes only for models with fixed
+# classes; an open-vocabulary model given no words detects the classes saved in it, excluded ones too. Such a pass is
+# turned into an ordinary class filter here: the model's saved classes minus the excluded ones (a few plurals and other
+# words count: "people" excludes "person"). Resolver sends EXCLUDE to these models only when /info says "adWorldExclude".
+AD_EXCLUDE_WORDS = {"people": "person", "persons": "person", "humans": "person", "human": "person", "men": "man",
+                    "women": "woman", "children": "child", "kids": "child", "teeth": "tooth", "feet": "foot",
+                    "mice": "mouse", "knives": "knife", "leaves": "leaf", "faces": "face", "eyes": "eye"}
+
+
+def _excluded_names(words, names):
+    """The model's class names that the excluded words mean (case ignored; plurals and AD_EXCLUDE_WORDS)."""
+    folded = {n.casefold(): n for n in names}
+    out = set()
+    for w in words:
+        w = w.casefold()
+        tries = [w, AD_EXCLUDE_WORDS.get(w, "")]
+        if w.endswith("ies"):
+            tries.append(w[:-3] + "y")
+        if w.endswith("es"):
+            tries.append(w[:-2])
+        if w.endswith("s"):
+            tries.append(w[:-1])
+        for t in tries:
+            if t and t in folded:
+                out.add(folded[t])
+                break
+    return out
+
+
+def ad_world_exclude(a):
+    """A pass (dict) with EXCLUDE on an open-vocabulary model: rewritten in place as a filter of the other saved classes.
+    Returns a line for the console, or None when nothing was changed."""
+    if not isinstance(a, dict) or not a.get("ad_model_classes_exclude"):
+        return None
+    import sys
+    cm = sys.modules.get("adetailer.classes")
+    cls = _ad_script_class()
+    g = getattr(getattr(cls, "get_ad_model", None), "__globals__", None) if cls is not None else None
+    if cm is None or not isinstance(g, dict):
+        return None
+    model = str(a.get("ad_model") or "")
+    path = (g.get("model_mapping") or {}).get(model)
+    is_open, names_of, parse = (getattr(cm, f, None) for f in ("is_open_vocab_model", "get_model_class_names", "parse_csv"))
+    if not path or not callable(is_open) or not is_open(str(path)) or not callable(names_of) or not callable(parse):
+        return None
+    words = parse(a.get("ad_model_classes_excluded") or "")
+    if not words:
+        return None
+    names = [str(c) for c in (names_of(str(path)) or [])]
+    if not names:
+        return f"{TAG} EXCLUDE on {model}: its saved classes couldn't be read, so nothing was excluded"
+    gone = _excluded_names(words, names)
+    keep = [n for n in names if n not in gone]
+    if not gone or not keep:
+        return f"{TAG} EXCLUDE on {model}: " + ("none of " + ", ".join(words) + " is one of its classes, nothing excluded" if not gone else "every class excluded, nothing excluded")
+    a["ad_model_classes"] = ", ".join(keep)
+    a["ad_model_classes_exclude"] = False
+    a["ad_model_classes_excluded"] = ""
+    return f"{TAG} EXCLUDE on {model}: {', '.join(sorted(gone))} left out, {len(keep)} of its {len(names)} classes detected"
+
+
 def ad_group_patch():
     """Wraps ADetailer Ultimate's Script for Group by class: the class Forge has loaded now (a UI reload loads a new one,
     patched at the next /info). False without Ultimate."""
@@ -1685,6 +1826,13 @@ def ad_group_patch():
                         flags.append(bool(a.pop(AD_GROUP_KEY, False)))
             except Exception:
                 flags = []
+            for i, a in enumerate(x for x in args_ if isinstance(x, dict)):
+                try:
+                    line = ad_world_exclude(a)
+                    if line:
+                        _log(f"{line} (pass {i + 1})")
+                except Exception:
+                    _log(f"{TAG} couldn't apply EXCLUDE to pass {i + 1}:\n{traceback.format_exc()}")
             self._resolver_group_flags = flags
             if any(flags):
                 _log(f"{TAG} Group by class on for pass {', '.join(str(i + 1) for i, f in enumerate(flags) if f)}")
@@ -1796,6 +1944,30 @@ def running_ad_tabs():
     return None
 
 
+def saved_cn_units():
+    """ControlNet's unit count from Forge's settings (control_net_unit_count, 3 when never saved). None while Forge's
+    ControlNet isn't loaded."""
+    try:
+        from modules import scripts, shared
+        if not any(s.title() == "ControlNet" for s in scripts.scripts_txt2img.alwayson_scripts):
+            return None
+        return int(shared.opts.data.get("control_net_unit_count", 3))
+    except Exception:
+        return None
+
+
+def running_cn_units():
+    """The ControlNet units Forge's UI was built with (one argument per unit; a UI reload builds them again)."""
+    try:
+        from modules import scripts
+        for s in scripts.scripts_txt2img.alwayson_scripts:
+            if s.title() == "ControlNet" and s.args_to is not None and s.args_from is not None:
+                return max(0, s.args_to - s.args_from)
+    except Exception:
+        pass
+    return None
+
+
 def gc_patch():
     global _gc_patched
     if _gc_patched:
@@ -1843,31 +2015,24 @@ def register(app):
         ad_group_patch()
     except Exception:
         pass
-    from secrets import compare_digest
-    from fastapi import Depends, HTTPException, Request
+    from fastapi import HTTPException, Request
     from fastapi.responses import FileResponse, JSONResponse, Response
-    from fastapi.security import HTTPBasic, HTTPBasicCredentials
-
-    basic = HTTPBasic(auto_error=False)
     from starlette.concurrency import run_in_threadpool
 
-    # Work runs off Forge's event loop (run_in_threadpool), so it never holds up Forge's other requests; a body that
-    # isn't a JSON object reads as {}.
-    async def body(request):
-        try:
-            b = await request.json()
-        except Exception:
-            return {}
-        return b if isinstance(b, dict) else {}
+    # Neo's endpoint takes the queue lock itself. We already hold it in
+    # _refresh_after, so refresh its database directly under the same lock.
+    for route in app.routes:
+        if getattr(route, "path", "") == "/sdapi/v1/refresh-embeddings":
+            owner = getattr(route.endpoint, "__self__", None)
+            db = getattr(owner, "embedding_db", None)
+            if db is not None:
+                def refresh_db():
+                    db.load_textual_inversion_embeddings(force_reload=True, sync_with_sd_model=False)
+                AFTER_DOWNLOAD["embedding"] = refresh_db
+            break
 
-    def auth(credentials: HTTPBasicCredentials = Depends(basic)):
-        spec = API_AUTH()
-        if not spec:
-            return True
-        users = dict(a.split(":", 1) for a in spec.split(",") if ":" in a)
-        if credentials and credentials.username in users and compare_digest(credentials.password, users[credentials.username]):
-            return True
-        raise HTTPException(status_code=401, detail="Incorrect username or password", headers={"WWW-Authenticate": "Basic"})
+    public, dep = security.dependencies()
+    body = security.body
 
     def ok(fn):
         try:
@@ -1876,19 +2041,32 @@ def register(app):
             return JSONResponse({"error": str(e)}, status_code=400)
         except Exception as e:
             _log(f"{TAG} error:\n{traceback.format_exc()}")
-            return JSONResponse({"error": _say(e)}, status_code=500)
+            return JSONResponse({"error": "Bridge operation failed. See the Forge console."}, status_code=500)
 
     P = "/resolver-bridge"
-    dep = [Depends(auth)]
 
     @app.get(P + "/ad-classes", dependencies=dep)
     def _ad_classes():
         return ok(lambda: {"models": ad_model_classes()})
 
-    @app.get(P + "/info", dependencies=dep)
-    def _info():
+    @app.post(P + "/pair", dependencies=public)
+    async def _pair(request: Request, response: Response):
+        response.headers["Cache-Control"] = "no-store"
+        data = await body(request)
+        token = security.exchange(data.get("code"), data.get("device"))
+        if not token:
+            raise HTTPException(401, "Invalid or expired pairing code")
+        return {"token": token}
+
+    @app.get(P + "/info", dependencies=public)
+    def _info(request: Request, response: Response):
+        response.headers["Cache-Control"] = "no-store"
         ad_fit_bbox_mode()
-        return ok(lambda: {"version": VERSION, "roots": roots(), "trash": trash_available(), "kinds": list(KINDS), "aes": aes_available(), "free": free_space(), "adBefore": ad_before_patch(), "gcGuard": gc_patch(), "resStep": running_res_step(), "adTabs": running_ad_tabs(), "adTabsSaved": saved_ad_tabs(), "adKind": _ad_kind(), "adGroup": ad_group_patch()})
+        info = {"version": VERSION, "authOk": security.paired(request), "tokenRequired": True,
+                "pairingActive": security.active(security.read("pair"))}
+        if not info["authOk"]:
+            return info
+        return ok(lambda: {**info, "apiVersion": API_VERSION, "build": BUILD, "capabilities": security.capabilities(), "trash": trash_available(), "kinds": list(KINDS), "aes": aes_available(), "free": free_space(), "adBefore": ad_before_patch(), "gcGuard": gc_patch(), "resStep": running_res_step(), "adTabs": running_ad_tabs(), "adTabsSaved": saved_ad_tabs(), "adKind": _ad_kind(), "adGroup": ad_group_patch(), "adWorldExclude": ad_group_patch(), "cnUnits": running_cn_units(), "cnUnitsSaved": saved_cn_units()})
 
     # The image before ADetailer for an image's seed: PNG, or 404 when it isn't kept.
     @app.get(P + "/ad-before", dependencies=dep)
@@ -1907,20 +2085,28 @@ def register(app):
 
     @app.get(P + "/models", dependencies=dep)
     def _models(kind: str):
-        return ok(lambda: {"kind": kind, "models": list_models(kind), "folders": folders(kind)})
+        return ok(lambda: model_listing(kind))
 
-    @app.get(P + "/preview", dependencies=dep)
-    def _preview(kind: str, path: str, w: int = 0):
+    # A preview key for <img src> links (preview route only; see rb_security.preview_key).
+    @app.get(P + "/preview-key", dependencies=dep)
+    def _preview_key(request: Request, response: Response):
+        response.headers["Cache-Control"] = "no-store"
+        return security.preview_key(request) or JSONResponse({"error": "token_required"}, status_code=401)
+
+    @app.get(P + "/preview", dependencies=security.preview_dependencies())
+    def _preview(kind: str, path: str, w: int = 0, k: str = ""):
+        # With a key the link changes when the key does, so the phone may keep the picture until then.
+        cache = "private, max-age=600" if k else "private, no-store"
         def f():
             full = _model_at(kind, path)
             for s in PREVIEW_SUFFIXES:
                 p = os.path.join(os.path.dirname(full), stem(full) + s)
-                if os.path.isfile(p):
+                if os.path.isfile(p) and security.regular(p) and security.within(roots()[kind], p):
                     if w and 16 <= w <= 512:
                         data = _thumb(p, w)
                         if data:
-                            return Response(content=data, media_type="image/jpeg", headers={"Cache-Control": "max-age=3600"})
-                    return FileResponse(p)
+                            return Response(content=data, media_type="image/jpeg", headers={"Cache-Control": cache})
+                    return FileResponse(p, headers={"Cache-Control": cache})
             return JSONResponse({"error": "no preview"}, status_code=404)
         return ok(f)
 
@@ -1990,14 +2176,18 @@ def register(app):
     async def _delete(request: Request):
         b = await body(request)
         perm = b.get("permanent") is True
+        if perm:
+            security.require_permanent()
         # "permanent" in the answer: an older bridge leaves it out, so the app knows it went to the bin
         return await run_in_threadpool(ok, lambda: {"trashed": delete(b.get("kind"), b.get("path"), perm), "permanent": perm})
 
+    rb_desktop.register(app, VERSION, downloads, cancel, scan_status)
     _log(f"{TAG} model routes registered under {P}/ (v{VERSION})")
 
 
 def _on_app_started(_demo, app):
     try:
+        security.start()
         _restore()
         register(app)
         ad_before_patch()
@@ -2009,6 +2199,7 @@ def _on_app_started(_demo, app):
 try:
     from modules import script_callbacks
     script_callbacks.on_app_started(_on_app_started)
+    script_callbacks.on_ui_tabs(rb_desktop.ui_tab)
     # Forge's own Reload UI too: this copy's download stops before the scripts are loaded again.
     script_callbacks.on_script_unloaded(lambda: halt_downloads(5.0))
 except Exception:

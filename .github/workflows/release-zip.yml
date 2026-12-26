@@ -1,0 +1,32 @@
+# Builds resolver-bridge.zip (one resolver-bridge folder, ready to extract into Forge's extensions) and attaches it to a
+# release when it's published. Run it by hand with a tag to rebuild an existing release's ZIP.
+name: Release ZIP
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to rebuild the ZIP for
+        required: true
+permissions:
+  contents: write
+jobs:
+  zip:
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+          path: resolver-bridge
+      - name: Build the ZIP
+        run: |
+          rm -rf resolver-bridge/.git resolver-bridge/.github
+          test -f resolver-bridge/scripts/bridge.py
+          zip -qr resolver-bridge.zip resolver-bridge
+      - name: Attach it to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" resolver-bridge.zip --clobber --repo "$GITHUB_REPOSITORY"

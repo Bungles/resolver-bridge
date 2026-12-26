@@ -5,3 +5,4 @@ state.json
 outputs.jsonl
 __pycache__/
 *.pyc
+.pytest_cache/
