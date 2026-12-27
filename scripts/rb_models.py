@@ -89,7 +89,7 @@ def _log(*a, **k):
         print(msg, file=k.get("file"), end=k.get("end", "\n"))
 
 
-VERSION = "1.8.3"
+VERSION = "1.8.4"
 API_VERSION = "1.8.1"  # What the dev's app checks (his bridge's feature level); VERSION is this bridge's release.
 # Says this is Bungles' bridge, whatever either bridge's version number is (the dev's could also say 1.8 one day).
 # Resolver's fork offers its extras only with it; the dev's bridge never sends it. Read from this file too (rb_system).
@@ -2076,7 +2076,7 @@ def register(app):
                 "pairingActive": security.active(security.read("pair"))}
         if not info["authOk"]:
             return info
-        return ok(lambda: {**info, "apiVersion": API_VERSION, "build": BUILD, "capabilities": security.capabilities(), "trash": trash_available(), "kinds": list(KINDS), "aes": aes_available(), "free": free_space(), "adBefore": ad_before_patch(), "gcGuard": gc_patch(), "resStep": running_res_step(), "adTabs": running_ad_tabs(), "adTabsSaved": saved_ad_tabs(), "adKind": _ad_kind(), "adGroup": ad_group_patch(), "adWorldExclude": ad_group_patch(), "cnUnits": running_cn_units(), "cnUnitsSaved": saved_cn_units()})
+        return ok(lambda: {**info, "apiVersion": API_VERSION, "featureLevel": VERSION, "build": BUILD, "capabilities": security.capabilities(), "trash": trash_available(), "kinds": list(KINDS), "aes": aes_available(), "free": free_space(), "adBefore": ad_before_patch(), "gcGuard": gc_patch(), "resStep": running_res_step(), "adTabs": running_ad_tabs(), "adTabsSaved": saved_ad_tabs(), "adKind": _ad_kind(), "adGroup": ad_group_patch(), "adWorldExclude": ad_group_patch(), "cnUnits": running_cn_units(), "cnUnitsSaved": saved_cn_units()})
 
     # The image before ADetailer for an image's seed: PNG, or 404 when it isn't kept.
     @app.get(P + "/ad-before", dependencies=dep)

@@ -562,6 +562,8 @@ def test_info_says_build(client):
     pair(client)
     info = client.get(P + "/info").json()
     assert info["build"] == "bungles"
+    # The dev's app reads the features a bridge has from featureLevel (its own bridge says it too).
+    assert info["featureLevel"] == models.VERSION
     client.headers.pop("X-Resolver-Token")
     assert "build" not in client.get(P + "/info").json()
 
