@@ -857,3 +857,80 @@ def test_releases_file_unreadable_is_ignored(monkeypatch, tmp_path):
     monkeypatch.setattr(system, "_releases", {})
     system._load_releases()
     assert system._releases == {}
+
+
+# ---- 1.8.6: changed files named; webui-user.bat kept; UPDATE ANYWAY backs them up and takes the new version ----
+def _g(cwd, *a):
+    import subprocess
+    subprocess.run(["git", *a], cwd=cwd, check=True, capture_output=True)
+
+
+@pytest.fixture
+def forge_repo(monkeypatch, tmp_path):
+    for k, v in {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}.items():
+        monkeypatch.setenv(k, v)
+    up = tmp_path / "up"; up.mkdir()
+    _g(up, "init", "-q", "-b", "neo")
+    (up / "webui-user.bat").write_text("set COMMANDLINE_ARGS=\n"); (up / "webui.py").write_text("v1\n"); (up / "style.css").write_text("a{}\n")
+    _g(up, "add", "-A"); _g(up, "commit", "-qm", "v1"); _g(up, "tag", "v1")
+    (up / "webui.py").write_text("v2\n"); (up / "webui-user.bat").write_text("set COMMANDLINE_ARGS=\nrem new\n")
+    _g(up, "commit", "-qam", "v2"); _g(up, "tag", "v2")
+    d = tmp_path / "forge"
+    _g(tmp_path, "clone", "-q", str(up), str(d)); _g(d, "reset", "-q", "--hard", "v1")
+    monkeypatch.setattr(system, "FORGE_DIR", lambda: str(d))
+    monkeypatch.setattr(system, "ALLOWED", lambda: True)
+    monkeypatch.setattr(system, "STATE", str(tmp_path / "state.json"))
+    monkeypatch.setattr(system, "forge_status", lambda check=False: {"repo": "Haoming02/sd-webui-forge-classic", "newer": [{"tag": "v2"}], "version": "v1", "exact": True})
+    monkeypatch.setattr(system, "_pending", [])
+    return d
+
+
+def test_forge_update_keeps_webui_user_bat(forge_repo):
+    (forge_repo / "webui-user.bat").write_text("set COMMANDLINE_ARGS=--api-auth user:pass --listen\n")
+    assert system._changed(str(forge_repo), system.KEEP_FILES) == []  # never stops an update
+    r = system.update_forge("v2")
+    assert (forge_repo / "webui.py").read_text() == "v2\n" and "backup" not in r
+    assert (forge_repo / "webui-user.bat").read_text() == "set COMMANDLINE_ARGS=--api-auth user:pass --listen\n"  # as it was
+    assert not (sec.STATE / "update-backups").exists()  # never copied anywhere (it can hold a password)
+
+
+def test_forge_update_names_changed_files(forge_repo):
+    (forge_repo / "style.css").write_text("a{color:red}\n")
+    with pytest.raises(system.BadRequest, match=r"Save local changes on the PC before updating: style\.css$"):
+        system.update_forge("v2")
+    assert (forge_repo / "webui.py").read_text() == "v1\n"
+
+
+def test_forge_update_anyway_backs_up_and_takes_the_new_version(forge_repo):
+    (forge_repo / "style.css").write_text("a{color:red}\n")
+    (forge_repo / "webui-user.bat").write_text("set COMMANDLINE_ARGS=--api-auth user:pass\n")
+    r = system.update_forge("v2", force=True)
+    from pathlib import Path
+    b = Path(r["backup"])
+    assert b.parent == sec.STATE / "update-backups" and b.name.startswith("Forge-Neo-")
+    assert (b / "style.css").read_text() == "a{color:red}\n" and "color:red" in (b / "changes.patch").read_text()
+    assert not (b / "webui-user.bat").exists()
+    assert (forge_repo / "style.css").read_text() == "a{}\n" and (forge_repo / "webui.py").read_text() == "v2\n"
+    assert (forge_repo / "webui-user.bat").read_text() == "set COMMANDLINE_ARGS=--api-auth user:pass\n"
+
+
+def test_extension_update_anyway(monkeypatch, forge_repo, tmp_path):
+    # An extension: the same check (no kept files), force backs up under its name.
+    p = str(forge_repo)
+    _g(forge_repo, "checkout", "-q", "neo"); _g(forge_repo, "reset", "-q", "--hard", "v1")
+    (forge_repo / "webui-user.bat").write_text("changed\n")
+    assert system._changed(p) == ["webui-user.bat"]
+    monkeypatch.setattr(system, "_origin", lambda q: "https://github.com/x/ext")
+    monkeypatch.setattr(system.security, "regular", lambda q: True)
+    with pytest.raises(system.BadRequest, match="before updating: webui-user.bat"):
+        system._safe_update(p, "https://github.com/x/ext", "Some Ext")
+    saved = system._safe_update(p, "https://github.com/x/ext", "Some Ext", force=True)
+    assert "Some-Ext-" in saved and (forge_repo / "webui.py").read_text() == "v2\n"
+    assert (forge_repo / "webui-user.bat").read_text() == "set COMMANDLINE_ARGS=\nrem new\n"
+
+
+def test_status_lists_changed_files(forge_repo):
+    (forge_repo / "style.css").write_text("x\n")
+    (forge_repo / "webui-user.bat").write_text("y\n")
+    out = system._git_status({"repo": ""}, str(forge_repo), False)
+    assert out["changed"] == ["style.css", "webui-user.bat"]

@@ -201,6 +201,63 @@ def _try(cwd, *args):
         return ""
 
 
+# Forge's launch settings (its command line arguments, --api-auth among them): changed on almost every PC, so they never
+# stop an update and aren't touched by one; they're set aside, the update done, and written back as they were (1.8.6).
+KEEP_FILES = ("webui-user.bat", "webui-user.sh")
+
+
+def _changed(p, keep=()):
+    """Files of the repository changed on the PC (staged or not; new files that git doesn't track aren't counted),
+    the ones in keep left out."""
+    out = _try(p, "-c", "core.quotepath=off", "diff", "--name-only", "HEAD")
+    return [f for f in out.splitlines() if f.strip() and f not in keep]
+
+
+def _set_aside(p, keep):
+    """The kept files that are changed: their contents, then git's own copy back, so the update can go ahead."""
+    held = {}
+    for f in _changed(p):
+        if f in keep and os.path.isfile(os.path.join(p, f)):
+            with open(os.path.join(p, f), "rb") as fh:
+                held[f] = fh.read()
+    if held:
+        git(p, "checkout", "HEAD", "--", *held)
+    return held
+
+
+def _put_back(p, held):
+    for f, data in held.items():
+        with open(os.path.join(p, f), "wb") as fh:
+            fh.write(data)
+
+
+def _force_clean(p, name, files):
+    """UPDATE ANYWAY: each changed file copied to update-backups (with a changes.patch of them all), then git's own
+    copy put back, so the update takes the new version. Returns the backup folder."""
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    dest = str(security.STATE / "update-backups" / f"{re.sub(r'[^A-Za-z0-9._-]+', '-', name).strip('-')}-{stamp}")
+    os.makedirs(dest, exist_ok=True)
+    for f in files:
+        src = os.path.join(p, f)
+        if os.path.isfile(src):  # deleted on the PC: nothing to copy (the patch says so)
+            os.makedirs(os.path.dirname(os.path.join(dest, f)), exist_ok=True)
+            shutil.copy2(src, os.path.join(dest, f))
+    with open(os.path.join(dest, "changes.patch"), "w", encoding="utf-8") as fh:
+        fh.write(_try(p, "diff", "--binary", "HEAD", "--", *files) + "\n")
+    git(p, "checkout", "HEAD", "--", *files)
+    return dest
+
+
+def _local_check(p, name, keep=(), force=False):
+    """Before an update: changed files stop it (named), unless force backs them up first. Returns the backup or None."""
+    files = _changed(p, keep)
+    if not files:
+        return None
+    if not force:
+        raise BadRequest("Save local changes on the PC before updating: " + ", ".join(files[:6]) + (f" and {len(files) - 6} more" if len(files) > 6 else ""))
+    return _force_clean(p, name, files)
+
+
 def _norm_url(u):
     u = (u or "").strip().lower().rstrip("/")
     return u[:-4] if u.endswith(".git") else u
@@ -319,6 +376,7 @@ def forge_status(check=False):
     exact = _try(d, "describe", "--tags", "--exact-match")
     dirty = [l for l in _try(d, "status", "--porcelain", "--untracked-files=no").splitlines() if l.strip()]
     out.update({"version": tag or "?", "exact": bool(exact), "branch": branch, "repo": repo, "dirty": len(dirty),
+                "changed": _changed(d, KEEP_FILES),
                 "date": _try(d, "log", "-1", "--format=%cI")})
     if not repo:
         out.setdefault("error", "Not from GitHub, so updates can't be checked.")
@@ -405,6 +463,7 @@ def _git_status(out, p, check):
         except Exception:
             pass
     out["date"] = _try(p, "log", "-1", "--format=%cI")
+    out["changed"] = _changed(p)
     log = _try(p, "log", "HEAD..@{u}", "--format=%cI%x09%s", "-n", "40")
     out["new"] = [dict(zip(("date", "msg"), l.split("\t", 1))) for l in log.splitlines() if "\t" in l]
     out["count"] = int(_try(p, "rev-list", "--count", "HEAD..@{u}") or 0)
@@ -522,7 +581,7 @@ def _note(what):
         _pending.append(what)
 
 
-def update_forge(tag, back=False):
+def update_forge(tag, back=False, force=False):
     _need_allowed()
     with _lock:
         d = FORGE_DIR()
@@ -535,21 +594,24 @@ def update_forge(tag, back=False):
         elif not any(n["tag"] == tag for n in st.get("newer", [])):
             raise BadRequest(f"{tag} isn't a newer Forge Neo release.")
         was = st.get("version") if st.get("version") not in (None, "?") else None  # its release (or the one it's based on)
-        if git(d, "status", "--porcelain", "--untracked-files=no"):
-            raise BadRequest("Save local changes on the PC before updating")
+        if back and not st.get("exact"):
+            raise BadRequest("Cannot roll back a modified release")
+        saved = _local_check(d, "Forge Neo", KEEP_FILES, force)
         git(d, "fetch", "origin", f"refs/tags/{tag}:refs/tags/{tag}", timeout=180)
-        # Advance clean checkouts only. Rollback requires the recorded release.
-        if not back:
-            git(d, "merge", "--ff-only", "refs/tags/" + tag, timeout=180)
-        else:
-            if not st.get("exact"):
-                raise BadRequest("Cannot roll back a modified release")
-            git(d, "reset", "--keep", "refs/tags/" + tag, timeout=180)
+        held = _set_aside(d, KEEP_FILES)
+        try:
+            # Advance clean checkouts only. Rollback requires the recorded release.
+            if not back:
+                git(d, "merge", "--ff-only", "refs/tags/" + tag, timeout=180)
+            else:
+                git(d, "reset", "--keep", "refs/tags/" + tag, timeout=180)
+        finally:
+            _put_back(d, held)
         # The release it was on, so it can go back (once); going back forgets it.
         _save_state({} if back else ({"forge_prev": was, "forge_to": tag} if was else {}))
         _note(f"Forge Neo {tag}")
-        _log(f"{TAG} Forge Neo updated to {tag} (restart to use it)")
-        return {"version": tag}
+        _log(f"{TAG} Forge Neo updated to {tag} (restart to use it)" + (f"; the files changed on the PC are in {saved}" if saved else ""))
+        return dict({"version": tag}, **({"backup": saved} if saved else {}))
 
 
 # Extensions that can't be on together: turning one on (or installing it) with alone=True turns the other off.
@@ -563,19 +625,22 @@ def _ext(key):
     raise BadRequest(f"unknown extension: {key}")
 
 
-def _safe_update(p, repo):
+def _safe_update(p, repo, name="", force=False):
+    """Returns the backup folder of files changed on the PC (force), or None."""
     if not security.regular(p) or _norm_url(_origin(p)) != _norm_url(repo):
         raise BadRequest("Unexpected extension repository")
-    if git(p, "status", "--porcelain", "--untracked-files=no"):
-        raise BadRequest("Save local changes on the PC before updating")
+    if _changed(p) and not force:
+        _local_check(p, name)
     upstream = git(p, "rev-parse", "--abbrev-ref", "@{u}")
     if not upstream.startswith("origin/"):
         raise BadRequest("The current branch must track origin")
+    saved = _local_check(p, name or os.path.basename(p), force=force)
     git(p, "fetch", "origin", timeout=120)
     git(p, "merge", "--ff-only", "@{u}")
+    return saved
 
 
-def update_bridge():
+def update_bridge(force=False):
     """Fast-forward to the configured upstream, as the extensions; its own files (hashes, downloads, state) aren't in the
     repo, so they stay. The new code runs after a restart."""
     _need_allowed()
@@ -594,10 +659,10 @@ def update_bridge():
             _note(BRIDGE[1])
             _log(f"{TAG} Resolver Bridge updated from its latest release ZIP (restart to use it); the previous copy is in {backup}")
             return {"date": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
-        _safe_update(p, BRIDGE[2])
+        saved = _safe_update(p, BRIDGE[2], BRIDGE[1], force)
         _note(BRIDGE[1])
-        _log(f"{TAG} Resolver Bridge updated (restart to use it)")
-        return {"date": _try(p, "log", "-1", "--format=%cI")}
+        _log(f"{TAG} Resolver Bridge updated (restart to use it)" + (f"; the files changed on the PC are in {saved}" if saved else ""))
+        return dict({"date": _try(p, "log", "-1", "--format=%cI")}, **({"backup": saved} if saved else {}))
 
 
 # ---------------------------------------------------------------------------
@@ -750,9 +815,9 @@ def _replace_bridge(fill, name, doing):
     return backup
 
 
-def update_extension(key):
+def update_extension(key, force=False):
     if key == "bridge":
-        return update_bridge()
+        return update_bridge(force)
     _need_allowed()
     k, name, url, use = _ext(key)
     with _lock:
@@ -760,10 +825,10 @@ def update_extension(key):
         if not f:
             raise BadRequest(f"{name} isn't installed.")
         p = os.path.join(EXT_DIR(), f)
-        _safe_update(p, url)  # as Forge's own Extensions tab updates
+        saved = _safe_update(p, url, name, force)  # as Forge's own Extensions tab updates
         _note(name)
-        _log(f"{TAG} {name} updated (restart to use it)")
-        return {"date": _try(p, "log", "-1", "--format=%cI")}
+        _log(f"{TAG} {name} updated (restart to use it)" + (f"; the files changed on the PC are in {saved}" if saved else ""))
+        return dict({"date": _try(p, "log", "-1", "--format=%cI")}, **({"backup": saved} if saved else {}))
 
 
 def install_extension(key, alone=False):
@@ -907,7 +972,7 @@ def register(app):
     @app.post(P + "/system/forge", dependencies=dep)
     async def _forge(request: Request):
         b = await body(request)
-        return await run_in_threadpool(ok, lambda: update_forge(str(b.get("tag") or ""), b.get("back") is True))
+        return await run_in_threadpool(ok, lambda: update_forge(str(b.get("tag") or ""), b.get("back") is True, b.get("force") is True))
 
     @app.post(P + "/system/bridge-source", dependencies=dep)
     async def _bridge_source(request: Request):
@@ -917,7 +982,7 @@ def register(app):
     @app.post(P + "/system/extension", dependencies=dep)
     async def _extension(request: Request):
         b = await body(request)
-        return await run_in_threadpool(ok, lambda: update_extension(str(b.get("key") or "")))
+        return await run_in_threadpool(ok, lambda: update_extension(str(b.get("key") or ""), b.get("force") is True))
 
     @app.post(P + "/system/install", dependencies=dep)
     async def _install(request: Request):

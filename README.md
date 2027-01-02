@@ -59,8 +59,8 @@ which are your work and are merged into this release so that one bridge serves b
      Forge, back up the folder and extract the new ZIP over the same path.
 3. Start Forge Neo with `--listen --api`. On first start it installs Send2Trash (Recycle Bin) and pyzipper
    (password-locked zips).
-4. On the Forge PC, open Forge (`http://127.0.0.1:7860`, or y port) and its **Resolver Bridge** tab. Pick the address
-   y phone can reach and click **Pair a phone**.
+4. On the Forge PC, open Forge (`http://127.0.0.1:7860`, or your port) and its **Resolver Bridge** tab. Pick the address
+   your phone can reach and click **Pair a phone**.
 5. In Resolver, turn on **Advanced Control** in Config, then **Connection > Scan QR** (or type the eight characters and
    tap **Pair**). With Forge's `--api-auth`, set the Forge login on the phone first.
 6. Turn on **Config > Interface > Show browser** for Civitai, Hugging Face, the models on the PC and downloads.
@@ -86,10 +86,10 @@ pairing again. Backups from Resolver include it, in plain text, only when *Keys 
   Forge's Extras tab).
 - **Recycle Bin**: deleted models, uninstalled extensions, replaced styles files and deleted originals go to the
   Recycle Bin, unless *Delete permanently* is on in Resolver and allowed on the PC.
-- **Downloads**: only from Civitai and Hugging Face, over https. Y Civitai key and Hugging Face token are used for
+- **Downloads**: only from Civitai and Hugging Face, over https. Your Civitai key and Hugging Face token are used for
   that one download and never stored or logged.
 - **Login**: with Forge's `--api-auth`, every route needs the same login, except the progress route (it only holds
-  counts). Use `--api-auth` if Forge can be reached from outside y home network. Over plain HTTP the login and the
+  counts). Use `--api-auth` if Forge can be reached from outside your home network. Over plain HTTP the login and the
   pairing travel unencrypted, so use a trusted network or HTTPS.
 - **Pairing**: without it, only the progress counts are served. A paired phone can read and manage models, previews,
   downloads, styles and originals, reload Forge's UI and read its status.
@@ -101,9 +101,13 @@ pairing again. Backups from Resolver include it, in plain text, only when *Keys 
   puts it in the picture's link. The key opens model previews only, lasts ten minutes, works only for the phone it was
   made for, and ends when Forge restarts or the phone is disconnected. It also stands in for Forge's `--api-auth` login
   on that one route, and can show in the Forge console's request log.
-- **Updates from the phone** are refused while the bridge's folder has local changes. They run Git (a ZIP install of
-  this bridge downloads its latest release's ZIP from github.com instead) and can install code, so check the sces
-  first. A ZIP update keeps the copy it replaces in `~/.resolver-bridge/<install>/bridge-backup`.
+- **Updates from the phone** run Git (a ZIP install of this bridge downloads its latest release's ZIP from github.com
+  instead) and can install code, so check the sources first. A ZIP update keeps the copy it replaces in
+  `~/.resolver-bridge/<install>/bridge-backup`.
+- **Files changed on the PC**: an update is refused while files of that repository are changed, and the phone lists them.
+  **Update anyway** copies them (and a `changes.patch`) to `~/.resolver-bridge/<install>/update-backups/`, then takes
+  the new version. Forge Neo's `webui-user.bat` and `webui-user.sh` (its launch settings) never stop an update: they're
+  kept as they are, and never copied.
 - **Restarting**: only works when Forge was started from `webui.bat` (or `webui-user.bat`). Reloading Forge's UI works
   however it was started, but not with `--nowebui`.
 - **What it updates**: Forge Neo's full releases, ADetailer-Neo, ADetailer Ultimate, sd-forge-couple, Tag Autocomplete
@@ -111,7 +115,7 @@ pairing again. Backups from Resolver include it, in plain text, only when *Keys 
 
 ## Switching to the stock bridge
 
-An app can switch this folder (`POST system/bridge-sce`, with updates allowed in the Resolver Bridge tab) to the
+An app can switch this folder (`POST system/bridge-source`, with updates allowed in the Resolver Bridge tab) to the
 stock Resolver Bridge by bojrodev, from his latest release ZIP. The folder keeps its name and its own files, so the
 most recently paired phone stays paired and downloads carry on; this bridge's extras (ADetailer extras, several phones,
 preview links) stop. The copy that was there is kept in `~/.resolver-bridge/<install>/bridge-backup` until the next
@@ -149,7 +153,7 @@ All under `/resolver-bridge/` except the first.
 | `POST styles` | Forge's styles file replaced |
 | `POST outputs/delete` | originals in Forge's output folders deleted |
 | `POST reload-ui` | Forge's UI reloaded (running downloads paused first) |
-| `POST restart` · `GET system` · `POST system/forge \| extension \| install \| enable \| uninstall \| bridge-sce` | Forge and its extensions (`system` also says what the PC allows); `bridge-sce` switches to the original bridge or to this one from git |
+| `POST restart` · `GET system` · `POST system/forge \| extension \| install \| enable \| uninstall \| bridge-source` | Forge and its extensions (`system` also says what the PC allows); `bridge-source` switches to the original bridge or to this one from git |
 
 ## Version numbers
 
