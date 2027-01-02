@@ -66,8 +66,8 @@ which are your work and are merged into this release so that one bridge serves b
 6. Turn on **Config > Interface > Show browser** for Civitai, Hugging Face, the models on the PC and downloads.
 
 A code lasts five minutes or five wrong guesses; **Cancel code** ends it sooner. Up to five phones (or tablets) can be
-paired; pairing one more disconnects the oldest, and pairing the same phone again replaces its old pairing (phones are
-told apart by the name Android gives them). **Forget this PC** on the phone, or **Disconnect** beside a phone in the
+paired; pairing one more disconnects the oldest, and pairing the same app again replaces its old pairing (Resolver 3.8
+and later send an ID of their own installation; older ones don't, so each pairing of theirs counts as a new phone). **Forget this PC** on the phone, or **Disconnect** beside a phone in the
 Forge tab, ends that phone's pairing. If the tab can't be
 opened, run **Bridge Settings.py** on the PC (Python with Tk) to make a code without Forge running.
 

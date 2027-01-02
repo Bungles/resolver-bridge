@@ -23,6 +23,7 @@ def isolated(monkeypatch, tmp_path):
     monkeypatch.setattr(models, "ROOTS", lambda: {key: str(tmp_path) for key in models.KINDS})
     monkeypatch.setattr(models, "HASH_CACHE", str(tmp_path / "cache.json"))
     monkeypatch.setattr(models, "DL_STATE", str(tmp_path / "dl.json"))
+    monkeypatch.setattr(system, "RELEASES", str(tmp_path / "releases.json"))
     monkeypatch.setattr(models, "_jobs", {})
     monkeypatch.setattr(models, "_order", [])
     for key in ("_start_worker", "_refresh_after", "_hash_later", "ad_before_patch", "gc_patch"):
@@ -54,7 +55,7 @@ def test_zip_install_reports_manual_update_without_git(monkeypatch, tmp_path):
 
 
 def pair(client):
-    data = {"code": sec.issue()}
+    data = {"code": sec.issue(), "installId": "b" * 36}
     response = client.post(P+"/pair", json=data)
     assert response.status_code == 200
     assert client.post(P+"/pair", json=data).status_code == 401
@@ -412,14 +413,26 @@ def test_registered_checkpoint_links_are_listing_only(tmp_path, client, monkeypa
 
 
 # ---- several phones, preview keys, permissions in system replies ----
-def pair_as(client, name):
-    r = client.post(P+"/pair", json={"code": sec.issue(), "device": name})
+def pair_as(client, name, install_id=None):
+    r = client.post(P+"/pair", json={"code": sec.issue(), "device": name, "installId": install_id})
     assert r.status_code == 200
     return r.json()["token"]
 
 
+def test_identical_phone_labels(client):
+    first, second = "a" * 36, "b" * 36
+    a = pair_as(client, "Pixel", first)
+    b = pair_as(client, "Pixel", second)
+    assert sec.device_of(a) and sec.device_of(b)
+    replacement = pair_as(client, "Pixel", first)
+    assert not sec.device_of(a) and sec.device_of(b) and sec.device_of(replacement)
+    assert all("install" not in item for item in sec.device_list())
+    x, y = pair_as(client, "Android phone"), pair_as(client, "Android phone")
+    assert sec.device_of(x) and sec.device_of(y)
+
+
 def test_several_phones(client):
-    a, b = pair_as(client, "Pixel"), pair_as(client, "Tablet")
+    a, b = pair_as(client, "Pixel"), pair_as(client, "Tablet", "c" * 36)
     for t in (a, b):
         assert client.get(P+"/info", headers={"X-Resolver-Token": t}).json()["authOk"]
     local = desktop_client(client)
@@ -432,7 +445,7 @@ def test_several_phones(client):
     assert client.get(P+"/info", headers={"X-Resolver-Token": b}).json()["authOk"]
     assert local.post(DESKTOP, json={"action": "revoke", "id": pixel}).status_code == 409
     # The same phone again replaces its old pairing; past five the oldest goes.
-    b2 = pair_as(client, "Tablet")
+    b2 = pair_as(client, "Tablet", "c" * 36)
     assert not client.get(P+"/info", headers={"X-Resolver-Token": b}).json()["authOk"]
     tokens = [pair_as(client, f"Phone {i}") for i in range(5)]
     assert not client.get(P+"/info", headers={"X-Resolver-Token": b2}).json()["authOk"]
@@ -634,7 +647,7 @@ def test_switch_route(client, switchable, monkeypatch):
 
 
 def test_single_phone_bridge_wins_when_newer(client):
-    a, b = pair_as(client, "Pixel"), pair_as(client, "Tablet")
+    a, b = pair_as(client, "Pixel"), pair_as(client, "Tablet", "c" * 36)
     assert sec.read("device")["name"] == "Tablet"  # what a one-phone bridge reads
     import time as t; t.sleep(0.01)
     other = "y" * 43  # paired on the dev's bridge after a switch
@@ -652,8 +665,77 @@ def test_desktop_ipv6_mapped_loopback(client, capsys):
     assert "isn't on this PC (from 192.168.1.5)" in capsys.readouterr().out
 
 
+def test_reload_ui_requires_system_permission(client, monkeypatch):
+    pair(client)
+    reloaded = []
+    monkeypatch.setattr(models, "NO_UI", lambda: False)
+    monkeypatch.setattr(models, "RELOAD_UI", lambda: reloaded.append(True))
+    monkeypatch.setattr(models, "halt_downloads", lambda *a, **kw: None)
+    assert client.post(P + "/reload-ui").status_code == 400
+    assert not reloaded
+    sec.write("permissions", {"system": True})
+    assert client.post(P + "/reload-ui").status_code == 200
 
-# ---- 1.8.1: ours installed from the release ZIP compares itself with the releases and updates from the latest ZIP ----
+
+def test_multi_phone_rapid_revoke_and_concurrency(client):
+    import threading
+    a = pair_as(client, "Phone A", "a" * 36)
+    b = pair_as(client, "Phone B", "b" * 36)
+    b_id = next(d["id"] for d in sec.device_list() if d["name"] == "Phone B")
+    # Immediate revoke within the same filesystem timestamp tick must invalidate cache at once.
+    assert sec.revoke(b_id)
+    assert sec.device_of(b) is None and sec.device_of(a) is not None
+    # Concurrent reads during repeated saves must never observe transient single-device state.
+    c = pair_as(client, "Phone C", "c" * 36)
+    errors = []
+    stop = threading.Event()
+    def reader():
+        while not stop.is_set():
+            if sec.device_of(a) is None:
+                errors.append("phone_a_dropped")
+                break
+    t = threading.Thread(target=reader)
+    t.start()
+    try:
+        for i in range(25):
+            pair_as(client, f"Phone D{i}", "d" * 36)
+    finally:
+        stop.set()
+        t.join(timeout=5)
+    assert not errors and sec.device_of(a) is not None and sec.device_of(c) is not None
+
+
+def test_preview_key_includes_ttl(client):
+    token = pair_as(client, "Pixel")
+    key = client.get(P + "/preview-key", headers={"X-Resolver-Token": token}).json()
+    assert key["ttl"] == sec.PREVIEW_TTL
+
+
+def test_adetailer_fit_restores_base_size_between_detections(monkeypatch):
+    monkeypatch.setattr(
+        sys.modules["modules"],
+        "script_callbacks",
+        SimpleNamespace(on_app_started=lambda *a: None, on_script_unloaded=lambda *a: None),
+        raising=False,
+    )
+    from scripts import bridge
+    class DummyScript:
+        def fix_p2(self, p, p2, pp, args, pred, j):
+            return None
+    bridge._ensure_adetailer_fit_patched(DummyScript)
+    s = DummyScript()
+    p2 = SimpleNamespace(width=1024, height=1024, image_mask=None)
+    pp = SimpleNamespace(image=SimpleNamespace(size=(1024, 512)))
+    args = SimpleNamespace(ad_inpaint_only_masked=True, ad_use_inpaint_width_height=False,
+                           ad_inpaint_only_masked_padding=0, ad_mask_blur=0)
+    # Detection 0 is wide and forces reshaping; detection 1 is small and must revert to 1024x1024.
+    pred = SimpleNamespace(bboxes=[(0, 0, 1024, 256), (400, 100, 500, 200)])
+    s.fix_p2(None, p2, pp, args, pred, 0)
+    assert (p2.width, p2.height) != (1024, 1024)
+    s.fix_p2(None, p2, pp, args, pred, 1)
+    assert (p2.width, p2.height) == (1024, 1024)
+
+
 def rel(tag, date="2026-12-26T11:05:48Z", body="notes"):
     return {"tag_name": tag, "published_at": date, "body": body, "draft": False, "prerelease": False}
 
@@ -753,3 +835,25 @@ def test_zip_stock_still_manual(zipped, monkeypatch):
     (p / "scripts" / "rb_models.py").write_text('VERSION = "1.8"\n')
     with pytest.raises(system.BadRequest, match="latest ZIP from the Resolver repository"):
         system.update_bridge()
+
+
+def test_releases_kept_across_a_restart(monkeypatch, tmp_path):
+    """Forge restarted after updating one extension: the releases read before (Forge's own update, release notes) are
+    still known, with no GitHub read, until the next check."""
+    monkeypatch.setattr(system, "_releases", {})
+    monkeypatch.setattr(system, "GET_JSON", lambda url: [rel("2.35", "2027-01-01T00:00:00Z", "new Forge"), rel("2.34") | {"draft": True}])
+    system._fetch_releases("Haoming02/sd-webui-forge-classic")
+    assert (tmp_path / "releases.json").exists()
+    monkeypatch.setattr(system, "_releases", {})  # a new Forge start
+    monkeypatch.setattr(system, "GET_JSON", lambda url: pytest.fail("not read from GitHub at start"))
+    system._load_releases()
+    got = system._releases["Haoming02/sd-webui-forge-classic"]
+    assert [r["tag_name"] for r in got] == ["2.35"] and got[0]["body"] == "new Forge"
+    assert set(got[0]) == {"tag_name", "published_at", "body", "target_commitish"}
+
+
+def test_releases_file_unreadable_is_ignored(monkeypatch, tmp_path):
+    (tmp_path / "releases.json").write_text("{not json")
+    monkeypatch.setattr(system, "_releases", {})
+    system._load_releases()
+    assert system._releases == {}

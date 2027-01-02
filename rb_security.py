@@ -30,11 +30,15 @@ def read(name):
 
 
 def write(name, data):
+    global _devices
     STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
     tmp = STATE / secrets.token_hex(12)
     with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
         json.dump(data, f)
     os.replace(tmp, STATE / name)
+    if name in ("device", "devices"):
+        with LOCK:
+            _devices = (None, [])
 
 
 def digest(value):
@@ -62,31 +66,46 @@ _devices = (None, [])
 
 def devices():
     global _devices
-    def mtime(name):
-        try:
-            return (STATE / name).stat().st_mtime_ns
-        except OSError:
-            return None
-    listed, single = mtime("devices"), mtime("device")
-    # "device" written after "devices": a bridge that keeps one phone (1.8 before this, or the dev's) paired or
-    # disconnected since, so its phone alone counts.
-    if listed is None or (single is not None and single > listed):
-        old = read("device")
-        return [dict(old, id=old.get("id") or old["hash"][:12])] if old.get("hash") else []
-    if _devices[0] != listed:
-        items = read("devices").get("list")
-        _devices = (listed, [d for d in items if isinstance(d, dict) and d.get("hash") and d.get("id")]
-                    if isinstance(items, list) else [])
-    return [dict(d) for d in _devices[1]]
+    with LOCK:
+        def stat_key(name):
+            try:
+                st = (STATE / name).stat()
+                return (st.st_mtime_ns, st.st_size)
+            except OSError:
+                return None
+        listed_st, single_st = stat_key("devices"), stat_key("device")
+        listed = listed_st[0] if listed_st else None
+        single = single_st[0] if single_st else None
+        # "device" written after "devices": a bridge that keeps one phone (1.8 before this, or the dev's) paired or
+        # disconnected since, so its phone alone counts.
+        if listed is None or (single is not None and single > listed):
+            old = read("device")
+            return [dict(old, id=old.get("id") or old["hash"][:12])] if old.get("hash") else []
+        if _devices[0] != listed_st:
+            items = read("devices").get("list")
+            _devices = (listed_st, [d for d in items if isinstance(d, dict) and d.get("hash") and d.get("id")]
+                        if isinstance(items, list) else [])
+        return [dict(d) for d in _devices[1]]
 
 
 def _save_devices(items):
-    # The newest phone also in "device", so a bridge that keeps one phone (after switching to the dev's) still knows
-    # it; written first, so "devices" stays the newer file.
-    newest = items[-1] if items else {}
-    write("device", {k: newest[k] for k in ("hash", "name", "pairedAt") if k in newest})
-    time.sleep(0.002)
-    write("devices", {"list": items})
+    global _devices
+    with LOCK:
+        # The newest phone also in "device", so a bridge that keeps one phone (after switching to the dev's) still knows
+        # it; written first, so "devices" stays the newer file.
+        newest = items[-1] if items else {}
+        write("device", {k: newest[k] for k in ("hash", "name", "pairedAt") if k in newest})
+        write("devices", {"list": items})
+        try:
+            dev_ns = (STATE / "device").stat().st_mtime_ns
+            list_path = STATE / "devices"
+            list_st = list_path.stat()
+            if list_st.st_mtime_ns < dev_ns:
+                os.utime(list_path, ns=(dev_ns, dev_ns))
+                list_st = list_path.stat()
+            _devices = ((list_st.st_mtime_ns, list_st.st_size), [dict(d) for d in items])
+        except OSError:
+            _devices = (None, [])
 
 
 def revoke(device_id=None):
@@ -108,7 +127,7 @@ def active(pair):
     return pair.get("expires", 0) > time.time() and pair.get("attempts", 0) > 0
 
 
-def exchange(code, name=None):
+def exchange(code, name=None, install_id=None):
     with LOCK:
         pair = read("pair")
         if not active(pair):
@@ -122,9 +141,15 @@ def exchange(code, name=None):
         token = secrets.token_urlsafe(32)
         label = "".join(c for c in name if c.isprintable()).strip()[:64] if isinstance(name, str) else ""
         label = label or "Android phone"
-        # The same phone paired again replaces its old entry; the oldest goes past MAX_DEVICES.
-        items = [d for d in devices() if d.get("name") != label]
-        items.append({"id": secrets.token_hex(6), "hash": digest(token), "name": label, "pairedAt": int(time.time())})
+        # Older clients send only a display label, which is not unique.
+        # A fresh valid pairing code is required even for a known installation.
+        items = devices()
+        item = {"id": secrets.token_hex(6), "hash": digest(token), "name": label, "pairedAt": int(time.time())}
+        if isinstance(install_id, str) and len(install_id) == 36 and install_id.isascii():
+            fingerprint = digest(install_id)
+            items = [d for d in items if d.get("install") != fingerprint]
+            item["install"] = fingerprint
+        items.append(item)
         _save_devices(items[-MAX_DEVICES:])
         return token
 
@@ -177,7 +202,7 @@ def preview_key(request):
     if not d:
         return None
     exp = int(time.time()) + PREVIEW_TTL
-    return {"key": f"{exp}.{d['id']}.{_sign(exp, d['id'])}", "expires": exp}
+    return {"key": f"{exp}.{d['id']}.{_sign(exp, d['id'])}", "expires": exp, "ttl": PREVIEW_TTL}
 
 
 def preview_key_ok(key):

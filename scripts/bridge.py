@@ -452,6 +452,14 @@ def _ensure_adetailer_fit_patched(script_class):
             return
 
         def patched_fix_p2(self, p, p2, pp, args, pred, j, *rest, **kw):
+            base = getattr(p2, "_resolver_bridge_base_size", None)
+            if base is not None:
+                p2.width, p2.height = base
+            else:
+                try:
+                    p2._resolver_bridge_base_size = (int(p2.width), int(p2.height))
+                except Exception:
+                    pass
             out = orig(self, p, p2, pp, args, pred, j, *rest, **kw)
             try:
                 if getattr(args, "ad_inpaint_only_masked", False) and not getattr(args, "ad_use_inpaint_width_height", False):

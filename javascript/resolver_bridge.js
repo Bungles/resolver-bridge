@@ -127,7 +127,7 @@
             show('dismiss', !!data.remaining);
             text('issue', data.remaining ? 'Generate new code' : devices.length ? 'Pair another phone' : 'Pair a phone');
             text('replace', !devices.length ? '' : 'Up to ' + (data.maxDevices || 5) + ' phones; pairing one more disconnects the oldest. '
-                + 'Pairing the same phone again replaces its old pairing.');
+                + 'Pairing the same Resolver 3.8 installation again replaces its old pairing.');
             if (!dirty) keys.forEach(k => { el(k).checked = data.permissions[k]; });
             const scans = el('scans'), jobs = el('jobs');
             scans.replaceChildren();

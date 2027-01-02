@@ -89,7 +89,7 @@ def _log(*a, **k):
         print(msg, file=k.get("file"), end=k.get("end", "\n"))
 
 
-VERSION = "1.8.4"
+VERSION = "1.8.5"
 API_VERSION = "1.8.1"  # What the dev's app checks (his bridge's feature level); VERSION is this bridge's release.
 # Says this is Bungles' bridge, whatever either bridge's version number is (the dev's could also say 1.8 one day).
 # Resolver's fork offers its extras only with it; the dev's bridge never sends it. Read from this file too (rb_system).
@@ -1160,6 +1160,8 @@ RELOAD_UI, NO_UI = _reload_ui, _no_ui
 # with --nowebui (no UI to reload). If the reload can't be asked for, downloads carry on.
 def reload_ui():
     global _halted
+    if not security.capabilities()["restart"]:
+        raise BadRequest("Enable system actions in the Resolver Bridge tab on the PC.")
     if NO_UI():
         raise BadRequest("Forge runs without its UI (--nowebui), so there's no UI to reload. Restart Forge instead.")
     _log(f"{TAG} reloading Forge's UI for Resolver")
@@ -1644,14 +1646,6 @@ def _ad_keep(seed, image):
             _ad_before.pop(next(iter(_ad_before)))
 
 
-# ADetailer-Neo and ADetailer Ultimate read one Forge setting, "match the inpainting resolution to the bounding box", with
-# different names for its choices (Neo's "Strict" is Ultimate's "1 megapixel (SDXL, Flux and newer)"). A choice the
-# running one doesn't have makes it use the original size, so it's changed to its equal there, once per start.
-AD_BBOX = {"ultimate": {"Strict": "1 megapixel (SDXL, Flux and newer)"},
-           "neo": {"1 megapixel (SDXL, Flux and newer)": "Strict", "Strict (SDXL only)": "Strict"}}
-_bbox_done = False
-
-
 def _ad_kind():
     """"ultimate" or "neo": the ADetailer Forge loaded (by its script file), or None."""
     try:
@@ -1665,6 +1659,14 @@ def _ad_kind():
     except Exception:
         pass
     return None
+
+
+# ADetailer-Neo and ADetailer Ultimate read one Forge setting, "match the inpainting resolution to the bounding box", with
+# different names for its choices (Neo's "Strict" is Ultimate's "1 megapixel (SDXL, Flux and newer)"). A choice the
+# running one doesn't have makes it use the original size, so it's changed to its equal there, once per start.
+AD_BBOX = {"ultimate": {"Strict": "1 megapixel (SDXL, Flux and newer)"},
+           "neo": {"1 megapixel (SDXL, Flux and newer)": "Strict", "Strict (SDXL only)": "Strict"}}
+_bbox_done = False
 
 
 def ad_fit_bbox_mode():
@@ -2063,7 +2065,7 @@ def register(app):
     async def _pair(request: Request, response: Response):
         response.headers["Cache-Control"] = "no-store"
         data = await body(request)
-        token = security.exchange(data.get("code"), data.get("device"))
+        token = security.exchange(data.get("code"), data.get("device"), data.get("installId"))
         if not token:
             raise HTTPException(401, "Invalid or expired pairing code")
         return {"token": token}

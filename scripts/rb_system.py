@@ -60,6 +60,7 @@ def _log(*a, **k):
 TAG = "[resolver-bridge]"
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATE = os.path.join(os.path.dirname(HERE), "state.json")
+RELEASES = os.path.join(os.path.dirname(HERE), "releases.json")  # the last GitHub releases read, kept across restarts
 # The extensions Resolver uses: key, name, repo, what the app uses it for.
 EXTS = (
     ("adetailer", "ADetailer-Neo", "https://github.com/Haoming02/ADetailer-Neo", "ADetailer passes"),
@@ -257,6 +258,31 @@ def _notes(rel):
     return {"tag": rel.get("tag_name"), "date": rel.get("published_at") or "", "notes": (rel.get("body") or "").strip()}
 
 
+_REL_FIELDS = ("tag_name", "published_at", "body", "target_commitish")
+
+
+def _load_releases():
+    """The releases read before this Forge start: without them a restart (after updating one extension) dropped Forge's
+    own update and the release notes until the next check, while the git copies still knew their new changes."""
+    try:
+        d = json.load(open(RELEASES, encoding="utf-8"))
+        if isinstance(d, dict):
+            for repo, rels in d.items():
+                if isinstance(rels, list) and repo not in _releases:
+                    _releases[repo] = [r for r in rels if isinstance(r, dict)]
+    except Exception:
+        pass
+
+
+def _save_releases():
+    try:
+        with open(RELEASES + ".tmp", "w", encoding="utf-8") as f:
+            json.dump({k: [{f2: r.get(f2) for f2 in _REL_FIELDS} for r in v] for k, v in _releases.items()}, f)
+        os.replace(RELEASES + ".tmp", RELEASES)
+    except Exception as e:
+        _log(f"{TAG} couldn't save releases.json: {e}")
+
+
 def _fetch_releases(repo):
     try:
         _releases[repo] = [r for r in GET_JSON(f"https://api.github.com/repos/{repo}/releases?per_page=40")
@@ -264,6 +290,10 @@ def _fetch_releases(repo):
     except Exception as e:
         _log(f"{TAG} couldn't read {repo}'s releases: {e}")
         raise
+    _save_releases()
+
+
+_load_releases()
 
 
 def forge_status(check=False):
@@ -581,7 +611,7 @@ SOURCES = {
     "original": ("the stock Resolver Bridge",
                  "https://github.com/bojrodev/Resolver-Stable-Diffusion-Client-for-android/releases/latest/download/resolver-bridge.zip"),
 }
-KEEP = {"hashes.json", "downloads.json", "state.json", "outputs.jsonl"}  # the bridge's own files, not in either copy
+KEEP = {"hashes.json", "downloads.json", "state.json", "outputs.jsonl", "releases.json"}  # the bridge's own files, not in either copy
 ZIP_MAX = 64 << 20
 
 
